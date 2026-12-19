@@ -1,0 +1,53 @@
+# Byte-compiled / optimized files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Testing & linting caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.cover
+
+# Runtime data: uploads, FAISS indexes, exports, SQLite checkpoints
+data/uploads/*
+data/indexes/*
+data/exports/*
+!data/uploads/.gitkeep
+!data/indexes/.gitkeep
+!data/exports/.gitkeep
+data/*.sqlite
+data/*.sqlite-*
+data/*.db
+
+# Model caches
+.cache/
+huggingface/
+
+# Logs
+logs/
+*.log
+
+# IDE & OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local agent tooling (Streamlit skill symlinks)
+.agents/
+.claude/
