@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 from pathlib import Path
-from typing import Final
+from tempfile import mkdtemp
+from typing import Any
 
-from src.utils.logging_config import get_logger
+logger = logging.getLogger(__name__)
 
-logger = get_logger("tools.document_tools")
-
-ALLOWED_DOCUMENT_EXTENSIONS: Final[frozenset[str]] = frozenset({".pdf", ".txt", ".md"})
-ALLOWED_DATA_EXTENSIONS: Final[frozenset[str]] = frozenset({".csv", ".xlsx", ".xls"})
-ALLOWED_UPLOAD_EXTENSIONS: Final[frozenset[str]] = (
-    ALLOWED_DOCUMENT_EXTENSIONS | ALLOWED_DATA_EXTENSIONS
-)
+ALLOWED_DOCUMENT_EXTENSIONS = frozenset({".pdf", ".txt", ".md"})
+ALLOWED_DATA_EXTENSIONS = frozenset({".csv", ".xlsx", ".xls"})
+ALLOWED_UPLOAD_EXTENSIONS = ALLOWED_DOCUMENT_EXTENSIONS | ALLOWED_DATA_EXTENSIONS
 
 
 class DocumentValidationError(ValueError):
@@ -47,9 +46,7 @@ def validate_uploaded_file(
         raise DocumentValidationError(f"Uploaded file is empty: {path.name}")
 
     limit_mb = (
-        max_size_mb
-        if max_size_mb is not None
-        else float(os.getenv("MAX_UPLOAD_FILE_MB", "25"))
+        max_size_mb if max_size_mb is not None else float(os.getenv("MAX_UPLOAD_FILE_MB", "25"))
     )
     if size_bytes > limit_mb * 1024 * 1024:
         raise DocumentValidationError(
@@ -164,3 +161,62 @@ def export_report_pdf(markdown_text: str, output_path: str | Path) -> Path:
     pdf.output(str(out))
     logger.info("Exported PDF report to %s", out)
     return out
+
+
+def sanitize_filename(filename: str) -> str:
+    """Strip directory components and unsafe characters from an uploaded filename."""
+    base = Path(filename).name
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
+    return cleaned or "uploaded_file"
+
+
+def save_uploaded_bytes(
+    filename: str,
+    data: bytes,
+    *,
+    upload_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Persist uploaded file bytes safely and validate type, size, and signature."""
+    target_dir = Path(upload_dir or os.getenv("UPLOAD_DIR", "data/uploads"))
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_name = sanitize_filename(filename)
+    ext = Path(safe_name).suffix.lower()
+    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported file extension {ext!r}. Allowed: {sorted(ALLOWED_UPLOAD_EXTENSIONS)}"
+        )
+
+    # Give each upload its own directory so two sessions can use the same filename.
+    dest = Path(mkdtemp(dir=target_dir)) / safe_name
+    try:
+        dest.write_bytes(data)
+        validated = validate_uploaded_file(dest)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        dest.parent.rmdir()
+        raise
+
+    return {
+        "file_name": validated.name,
+        "file_path": str(validated),
+        "file_type": validated.suffix.lower().lstrip("."),
+        "size_kb": round(validated.stat().st_size / 1024, 1),
+    }
+
+
+EXPORTERS = {"md": export_report_markdown, "pdf": export_report_pdf, "docx": export_report_docx}
+
+
+def export_report_files(
+    text: str, *, base_name="research_report", export_dir=None, formats=("md", "pdf", "docx")
+) -> dict[str, Path]:
+    """Write only the requested formats, using a filename safe for local storage."""
+    folder = Path(export_dir or os.getenv("EXPORT_DIR", "data/exports"))
+    stem = re.sub(r"[^a-zA-Z0-9]+", "_", base_name.lower()).strip("_")[:48] or "research_report"
+    files = {}
+    for extension in formats:
+        extension = extension.lower().lstrip(".")
+        if extension in EXPORTERS:
+            files[extension] = EXPORTERS[extension](text, folder / f"{stem}.{extension}")
+    return files

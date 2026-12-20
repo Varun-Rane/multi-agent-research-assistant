@@ -25,18 +25,15 @@ def load_tabular_dataset(file_path: str | Path) -> pd.DataFrame:
     return pd.read_excel(validated)
 
 
-def profile_tabular_dataset(
-    file_path: str | Path,
-    *,
-    max_categorical_cols: int = 8,
-    max_preview_rows: int = 5,
-) -> dict[str, Any]:
-    """Compute deterministic descriptive statistics and trends for a dataset."""
-    df = load_tabular_dataset(file_path)
-    path = Path(file_path)
+def profile_tabular_dataset(file_path: str | Path) -> dict[str, Any]:
+    """Compute the statistics the assistant and data page use."""
+    return profile_dataframe(load_tabular_dataset(file_path), Path(file_path))
+
+
+def profile_dataframe(df: pd.DataFrame, path: Path) -> dict:
+    """Keep summary statistics in graph checkpoints. The data page previews the live table."""
 
     numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
-    categorical_cols = [c for c in df.columns if c not in numeric_cols]
 
     numeric_summary: dict[str, dict[str, float | int | None]] = {}
     for col in numeric_cols:
@@ -52,11 +49,6 @@ def profile_tabular_dataset(
             "median": round(float(series.median()), 4),
             "max": round(float(series.max()), 4),
         }
-
-    categorical_summary: dict[str, dict[str, int]] = {}
-    for col in categorical_cols[:max_categorical_cols]:
-        counts = df[col].dropna().astype(str).value_counts().head(5)
-        categorical_summary[str(col)] = {str(k): int(v) for k, v in counts.items()}
 
     top_correlations: list[dict[str, Any]] = []
     if len(numeric_cols) >= 2:
@@ -75,12 +67,9 @@ def profile_tabular_dataset(
         "row_count": int(df.shape[0]),
         "column_count": int(df.shape[1]),
         "columns": [str(c) for c in df.columns],
-        "dtypes": {str(col): str(dtype) for col, dtype in df.dtypes.items()},
         "missing_values": {str(col): int(cnt) for col, cnt in df.isna().sum().items()},
         "numeric_summary": numeric_summary,
-        "categorical_top_values": categorical_summary,
         "top_correlations": top_correlations[:5],
-        "preview_rows": df.head(max_preview_rows).fillna("").to_dict(orient="records"),
     }
 
 

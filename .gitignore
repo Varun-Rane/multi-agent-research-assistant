@@ -23,15 +23,8 @@ htmlcov/
 *.cover
 
 # Runtime data: uploads, FAISS indexes, exports, SQLite checkpoints
-data/uploads/*
-data/indexes/*
-data/exports/*
-!data/uploads/.gitkeep
-!data/indexes/.gitkeep
-!data/exports/.gitkeep
-data/*.sqlite
-data/*.sqlite-*
-data/*.db
+data/
+requirements.txt
 
 # Model caches
 .cache/
@@ -51,4 +44,7 @@ Thumbs.db
 # Local agent tooling (Streamlit skill symlinks)
 .agents/
 .claude/
-.streamlit/
+
+# Share the theme, keep local settings and secrets private.
+.streamlit/*
+!.streamlit/config.toml

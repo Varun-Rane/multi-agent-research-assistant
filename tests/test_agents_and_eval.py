@@ -6,29 +6,22 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.agents import (
-    academic_agent,
-    critic_agent,
-    data_analysis_agent,
-    knowledge_agent,
-    query_understanding,
-    report_agent,
-    research_planner,
-    supervisor,
-    verification_agent,
-    web_research_agent,
-)
-from src.evaluation.answer_evaluation import (
+from src.agents import specialists
+from src.agents.critic import review
+from src.agents.planning import make_plan, supervise, understand_query
+from src.agents.report import write_report
+from src.agents.verification import verify
+from src.metrics import (
     compute_citation_validity,
     evaluate_research_run,
+    evaluate_retrieval_batch,
     extract_inline_citations,
 )
-from src.evaluation.retrieval_metrics import evaluate_retrieval_batch
-from src.graph.state import create_initial_state
-from src.rag.retriever import DocumentRetriever
-from src.tools.academic_search import AcademicPaper, CombinedAcademicSearch
+from src.state import create_initial_state
+from src.tools import academic_search
+from src.tools.academic_search import AcademicPaper
+from src.tools.rag import DocumentRetriever
 from src.tools.web_search import WebSearchResult
-from tests.test_tools_and_rag import _HashEmbedder
 
 
 class _FakeWebProvider:
@@ -81,21 +74,23 @@ def test_planning_and_supervisor_agents(tmp_path: Path) -> None:
             {"file_name": "stats.csv", "file_path": str(csv_file), "file_type": "csv"},
         ],
     )
-    qu_out = query_understanding.run(state)
+    qu_out = understand_query(state)
     state.update(qu_out)
     assert state["structured_query"]["intent"] == "comparison"
     assert state["needs_clarification"] is False
 
-    rp_out = research_planner.run(state)
+    rp_out = make_plan(state)
     state.update(rp_out)
     agents_planned = {t["agent"] for t in state["research_plan"]}
     assert {"knowledge", "data_analysis", "web", "academic"} <= agents_planned
 
-    sup_out = supervisor.run(state)
+    sup_out = supervise(state)
     assert len(sup_out["selected_agents"]) == 4
 
 
-def test_specialist_verification_critic_and_report_agents(tmp_path: Path) -> None:
+def test_specialist_verification_critic_and_report_agents(
+    tmp_path: Path, embedder, monkeypatch
+) -> None:
     doc_file = tmp_path / "guide.txt"
     doc_file.write_text("FAISS performs fast vector similarity search.", encoding="utf-8")
     csv_file = tmp_path / "bench.csv"
@@ -109,13 +104,14 @@ def test_specialist_verification_critic_and_report_agents(tmp_path: Path) -> Non
         ],
     )
 
-    retriever = DocumentRetriever(embedder=_HashEmbedder())
-    k_out = knowledge_agent.run(state, retriever=retriever)
-    w_out = web_research_agent.run(state, search_provider=_FakeWebProvider())
-    a_out = academic_agent.run(
-        state, search_client=CombinedAcademicSearch(providers=[_FakeAcademicProvider()])
-    )
-    d_out = data_analysis_agent.run(state)
+    monkeypatch.setattr(specialists, "search_duckduckgo", _FakeWebProvider().search)
+    monkeypatch.setattr(academic_search, "search_arxiv", _FakeAcademicProvider().search)
+    monkeypatch.setattr(academic_search, "search_semantic_scholar", _FakeAcademicProvider().search)
+    retriever = DocumentRetriever(embedder=embedder)
+    k_out = specialists.search_documents(state, retriever=retriever)
+    w_out = specialists.search_web(state)
+    a_out = specialists.search_papers(state)
+    d_out = specialists.analyze_data(state)
 
     assert len(k_out["rag_evidence"]) == 1
     assert len(w_out["web_evidence"]) == 1  # low-credibility item filtered
@@ -128,7 +124,7 @@ def test_specialist_verification_critic_and_report_agents(tmp_path: Path) -> Non
     state["data_analysis_results"] = d_out["data_analysis_results"]
     state["sources"] = k_out["sources"] + w_out["sources"] + a_out["sources"] + d_out["sources"]
 
-    v_out = verification_agent.run(state)
+    v_out = verify(state)
     state.update(v_out)
     # The uploaded latency table alone says nothing about FAISS.
     assert len(state["verified_claims"]) == 3
@@ -136,11 +132,11 @@ def test_specialist_verification_critic_and_report_agents(tmp_path: Path) -> Non
     assert "bench.csv" in state["unsupported_claims"][0]["claim"]
     assert state["current_route"] == "needs_more_research"
 
-    c_out = critic_agent.run(state)
+    c_out = review(state)
     assert c_out["research_iteration"] == 1
     assert c_out["critic_feedback"]["gaps"]
 
-    rep_out = report_agent.run(
+    rep_out = write_report(
         state,
         export_formats=["md", "pdf", "docx"],
         export_dir=tmp_path / "exports",
@@ -174,3 +170,15 @@ def test_retrieval_and_citation_evaluation_metrics() -> None:
     validity = compute_citation_validity("Claim one [src_1] and fake [missing_9].", {"src_1"})
     assert validity["citation_precision"] == 0.5
     assert validity["dangling_citations"] == ["missing_9"]
+
+
+def test_academic_provider_failure_keeps_other_results_and_warns(monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise TimeoutError("provider details")
+
+    monkeypatch.setattr(academic_search, "search_arxiv", unavailable)
+    monkeypatch.setattr(academic_search, "search_semantic_scholar", _FakeAcademicProvider().search)
+    result = specialists.search_papers(create_initial_state("Compare workflows"))
+    assert result["academic_evidence"][0]["abstract"] == "Empirical study on Compare workflows."
+    assert result["agent_execution_results"][0]["status"] == "degraded"
+    assert "provider details" not in str(result)

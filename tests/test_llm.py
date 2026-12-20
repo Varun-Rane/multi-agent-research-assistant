@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 import pytest
-from langchain_core.runnables import RunnableLambda, RunnableWithFallbacks
+from langchain_core.runnables import RunnableLambda
 from pydantic import SecretStr
 
-from src.agents.query_understanding import StructuredQuerySchema, run
-from src.graph.state import create_initial_state
-from src.llm import model
-from src.llm.model import (
+from src import llm
+from src.agents.planning import StructuredQuerySchema, understand_query
+from src.llm import (
     LLMProviderError,
     LLMSettings,
+    ask_with_fallback,
+    bind_schema,
     get_llm,
-    get_llm_with_fallback,
 )
-from src.llm.prompts import PROMPT_REGISTRY, build_agent_prompt
+from src.prompts import PROMPT_REGISTRY, build_agent_prompt
+from src.state import create_initial_state
 
 
 def test_get_llm_raises_without_groq_key() -> None:
@@ -55,15 +56,19 @@ def test_get_llm_builds_groq_model_with_tiers() -> None:
     assert getattr(fast, "model_name", None) == "llama-3.1-8b-instant"
 
 
-def test_get_llm_with_fallback_attaches_fast_tier() -> None:
-    settings = LLMSettings(
-        _env_file=None,
-        LLM_PROVIDER="groq",
-        GROQ_API_KEY=SecretStr("gsk_test_dummy_key_12345"),
-        HUGGINGFACEHUB_API_TOKEN=None,
-    )
-    chain = get_llm_with_fallback(tier="primary", settings=settings)
-    assert isinstance(chain, RunnableWithFallbacks)
+def test_invalid_text_tries_fast_groq_before_huggingface(monkeypatch):
+    calls = []
+
+    def get_model(provider, tier, **kwargs):
+        calls.append((provider, tier))
+        return RunnableLambda(lambda _: " " if tier == "primary" else "fast answer")
+
+    monkeypatch.setattr(llm, "get_llm", get_model)
+    prompt = build_agent_prompt("report", "{question}")
+    answer, alternate = ask_with_fallback(prompt, {"question": "Research"}, "primary", 0.1)
+    assert answer == "fast answer"
+    assert alternate == "groq (fast)"
+    assert calls == [("groq", "primary"), ("groq", "fast")]
 
 
 def test_build_agent_prompt_valid_and_invalid_keys() -> None:
@@ -82,7 +87,7 @@ def test_huggingface_structured_runner_can_be_built_offline(monkeypatch):
     settings = LLMSettings(
         _env_file=None, LLM_PROVIDER="huggingface", HUGGINGFACEHUB_API_TOKEN="offline-test"
     )
-    runner = get_llm_with_fallback(settings=settings, schema=StructuredQuerySchema)
+    runner = bind_schema(get_llm(settings=settings), StructuredQuerySchema, "huggingface")
     assert runner is not None
 
 
@@ -116,8 +121,8 @@ def test_structured_agent_recovers_on_alternate_provider(monkeypatch, failure):
             raise LLMProviderError("Unavailable")
         return Chat(provider)
 
-    monkeypatch.setattr(model, "get_llm", get_model)
-    result = run(create_initial_state("Compare algorithms"))
+    monkeypatch.setattr(llm, "get_llm", get_model)
+    result = understand_query(create_initial_state("Compare algorithms"))
     assert result["structured_query"]["domain"] == "from alternate"
     assert calls[-1] == "huggingface"
     assert "huggingface" in result["agent_execution_results"][0]["reason"]
@@ -128,15 +133,21 @@ def test_structured_primary_survives_incompatible_fallback(monkeypatch):
         def with_structured_output(self, schema):
             return RunnableLambda(lambda _: schema(domain="primary works"))
 
-    monkeypatch.setattr(
-        model, "get_llm", lambda provider, **_: Chat() if provider == "groq" else object()
-    )
-    result = run(create_initial_state("Compare algorithms"))
+    calls = []
+
+    def get_model(provider, **kwargs):
+        calls.append(provider)
+        return Chat() if provider == "groq" else object()
+
+    monkeypatch.setattr(llm, "get_llm", get_model)
+    result = understand_query(create_initial_state("Compare algorithms"))
     assert result["structured_query"]["domain"] == "primary works"
+    assert calls == ["groq"]
     assert result["agent_execution_results"][0]["status"] == "completed"
 
 
 def test_no_compatible_models_fails_explicitly(monkeypatch):
-    monkeypatch.setattr(model, "get_llm", lambda **_: object())
+    monkeypatch.setattr(llm, "get_llm", lambda **_: object())
     with pytest.raises(LLMProviderError):
-        get_llm_with_fallback(schema=StructuredQuerySchema)
+        prompt = build_agent_prompt("query_understanding", "{question}")
+        ask_with_fallback(prompt, {"question": "Research"}, "fast", 0.0, StructuredQuerySchema)

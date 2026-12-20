@@ -3,8 +3,9 @@
 import pytest
 from langchain_core.runnables import RunnableLambda
 
-from src.agents import report_agent, verification_agent
-from src.graph.state import create_initial_state
+from src.agents.report import write_report
+from src.agents.verification import verify
+from src.state import create_initial_state
 
 
 class _Assessment:
@@ -31,14 +32,14 @@ def _state():
 
 def test_matching_id_and_model_summary_do_not_establish_relevance_or_support():
     state = _state()
-    result = verification_agent.run(state)
+    result = verify(state)
     assert [c["claim"] for c in result["verified_claims"]] == [
         "Solar energy production was 10 MWh."
     ]
     assert result["current_route"] == "needs_more_research"
     assert "piano" in result["unsupported_claims"][0]["claim"]
     del state["web_evidence"][0]["content"]
-    assert not verification_agent.run(state)["verified_claims"]
+    assert not verify(state)["verified_claims"]
 
 
 @pytest.mark.parametrize(
@@ -54,7 +55,7 @@ def test_matching_id_and_model_summary_do_not_establish_relevance_or_support():
     ],
 )
 def test_model_cannot_verify_unrelated_or_invented_claims(claim, ids):
-    result = verification_agent.run(_state(), llm=_Assessment(claim, ids))
+    result = verify(_state(), llm=_Assessment(claim, ids))
     assert result["verified_claims"] == []
     assert result["unsupported_claims"][0]["status"] == "unsupported"
     assert result["unsupported_claims"][0]["source_ids"] == []
@@ -63,7 +64,7 @@ def test_model_cannot_verify_unrelated_or_invented_claims(claim, ids):
 
 def test_supported_claim_only_retains_citations_that_support_it():
     claim = "Solar energy production was 10 MWh."
-    result = verification_agent.run(_state(), llm=_Assessment(claim, ["one", "two", "fake"]))
+    result = verify(_state(), llm=_Assessment(claim, ["one", "two", "fake"]))
     assert result["verified_claims"][0]["source_ids"] == ["one"]
     assert result["current_route"] == "sufficient"
 
@@ -72,7 +73,37 @@ def test_shared_generic_term_does_not_verify_a_different_subject():
     state = create_initial_state("What is the capital of France?")
     state["sources"] = [{"source_id": "one"}]
     state["web_evidence"] = [{"source_id": "one", "content": "The capital of Italy is Rome."}]
-    assert not verification_agent.run(state)["verified_claims"]
+    assert not verify(state)["verified_claims"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"What is the mean latency?",',
+        "**What is the mean latency?**",
+        "`result = df.latency.mean()`.",
+    ],
+)
+def test_questions_and_standalone_inline_code_are_not_findings(text):
+    state = create_initial_state("What is the mean latency?")
+    state["sources"] = [{"source_id": "doc"}]
+    state["rag_evidence"] = [{"source_id": "doc", "excerpt": text}]
+    assert not verify(state)["verified_claims"]
+
+
+def test_overlapping_chunks_on_one_page_give_one_finding():
+    state = create_initial_state("What is the mean latency?")
+    statement = "The mean latency is 20 ms."
+    state["sources"] = [
+        {"source_id": sid, "file_path": "study.pdf", "page": 2} for sid in ("one", "two")
+    ]
+    state["rag_evidence"] = [
+        {"source_id": "one", "excerpt": "Benchmark results. " + statement},
+        {"source_id": "two", "excerpt": statement + " Further discussion."},
+    ]
+    claims = verify(state)["verified_claims"]
+    assert [c["claim"] for c in claims] == [statement]
+    assert claims[0]["source_ids"] == ["one"]
 
 
 @pytest.mark.parametrize("dated", [True, False])
@@ -85,7 +116,7 @@ def test_partial_or_outdated_evidence_cannot_satisfy_verification(dated):
         ["one"],
         "verified" if dated else "partially_supported",
     )
-    result = verification_agent.run(state, llm=model)
+    result = verify(state, llm=model)
     assert result["verified_claims"] == []
     assert result["unsupported_claims"][0]["status"] == "partially_supported"
     assert result["current_route"] == "needs_more_research"
@@ -106,7 +137,7 @@ def test_dataset_support_comes_from_profile_values():
             "summary": "The mean is 500.",
         }
     ]
-    result = verification_agent.run(state)
+    result = verify(state)
     assert result["current_route"] == "sufficient"
     assert "7" in result["verified_claims"][0]["claim"]
     assert "500" not in str(result["verified_claims"])
@@ -115,22 +146,18 @@ def test_dataset_support_comes_from_profile_values():
 def _verified_state():
     state = _state()
     state["web_evidence"].pop()
-    state.update(
-        verification_agent.run(
-            state, llm=_Assessment("Solar energy production was 10 MWh.", ["one"])
-        )
-    )
+    state.update(verify(state, llm=_Assessment("Solar energy production was 10 MWh.", ["one"])))
     return state
 
 
 def test_successful_report_and_visible_upstream_failure():
     state = _verified_state()
     llm = RunnableLambda(lambda _: "Solar energy production was 10 MWh. [one]")
-    good = report_agent.run(state, llm=llm)
+    good = write_report(state, llm=llm)
     assert good["completion_status"] == "completed"
     assert "Degraded" not in good["final_answer"]
     state["errors"] = [{"agent": "academic", "message": "private details"}]
-    partial = report_agent.run(state, llm=llm)
+    partial = write_report(state, llm=llm)
     assert partial["completion_status"] == "degraded"
     assert "academic" in partial["final_answer"]
     assert "private details" not in partial["final_answer"]
@@ -139,7 +166,7 @@ def test_successful_report_and_visible_upstream_failure():
 
 @pytest.mark.parametrize("response", ["", None, "An unsupported report [bogus]", "No citations"])
 def test_invalid_report_falls_back_explicitly(response, tmp_path):
-    result = report_agent.run(
+    result = write_report(
         _verified_state(),
         llm=RunnableLambda(lambda _: response),
         export_formats=["md"],
@@ -156,7 +183,7 @@ def test_model_errors_do_not_leak_into_state_or_reports():
     def fail(_):
         raise RuntimeError("private request details")
 
-    result = report_agent.run(_verified_state(), llm=RunnableLambda(fail))
+    result = write_report(_verified_state(), llm=RunnableLambda(fail))
     assert "private request details" not in str(result)
     assert result["agent_execution_results"][0]["error_type"] == "RuntimeError"
     assert "LLM unavailable" in result["final_answer"]
@@ -164,7 +191,7 @@ def test_model_errors_do_not_leak_into_state_or_reports():
 
 def test_no_evidence_suppresses_generative_synthesis():
     calls = []
-    result = report_agent.run(
+    result = write_report(
         create_initial_state("No results"), llm=RunnableLambda(lambda _: calls.append("called"))
     )
     assert not calls
@@ -185,8 +212,8 @@ def test_repeated_dataset_is_reported_once_and_rejected_text_is_not_a_finding():
     state["sources"] = [{"source_id": "data"}, {"source_id": "other"}]
     state["data_analysis_results"] = [profile, profile.copy()]
     state["web_evidence"] = [{"source_id": "other", "excerpt": "Unrelated example passage."}]
-    state.update(verification_agent.run(state))
-    report = report_agent.run(state)["final_answer"]
+    state.update(verify(state))
+    report = write_report(state)["final_answer"]
     assert len(state["unsupported_claims"]) == 1
     assert "Unrelated example passage" not in report
     assert report.count("### bench.csv") == 1

@@ -5,18 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from src.graph.nodes import AgentHandlers
-from src.graph.state import create_initial_state
-from src.graph.workflow import build_workflow
-from src.memory.checkpointer import (
-    get_memory_checkpointer,
+from src.memory import (
     get_sqlite_checkpointer,
     list_thread_history,
     make_thread_config,
 )
-from src.utils.cost_tracker import CostTracker, extract_token_usage
+from src.metrics import CostTracker, extract_token_usage
+from src.state import create_initial_state
+from src.workflow import build_workflow
 
 
 def test_cost_tracker_and_token_extraction() -> None:
@@ -50,7 +49,7 @@ def test_sqlite_checkpointer_persists_workflow_history(tmp_path: Path) -> None:
         }
 
     app = build_workflow(
-        handlers=AgentHandlers(
+        handlers=dict(
             web=_ok("web", "web_evidence"),
             academic=_ok("academic", "academic_evidence"),
         ),
@@ -66,7 +65,7 @@ def test_sqlite_checkpointer_persists_workflow_history(tmp_path: Path) -> None:
     assert history[0]["user_query"] == "Test memory persistence"
 
     saver.conn.close()
-    mem_saver = get_memory_checkpointer()
+    mem_saver = InMemorySaver()
     assert mem_saver is not None
 
 
@@ -86,9 +85,7 @@ def test_new_queries_clear_reducers_even_on_same_sqlite_thread(tmp_path):
             "agent_execution_results": [{"agent": "old_agent", "status": "failed"}],
         }
 
-    graph = build_workflow(
-        handlers=AgentHandlers(web=collect, academic=lambda _: {}), checkpointer=saver
-    )
+    graph = build_workflow(handlers=dict(web=collect, academic=lambda _: {}), checkpointer=saver)
     try:
         seed = create_initial_state("Prior topic", max_iterations=1)
         for _ in range(2):
@@ -114,8 +111,8 @@ def test_new_queries_clear_reducers_even_on_same_sqlite_thread(tmp_path):
 def test_clarification_resume_does_not_reset_the_current_run():
     config = make_thread_config("clarification")
     app = build_workflow(
-        handlers=AgentHandlers(web=lambda _: {}, academic=lambda _: {}),
-        checkpointer=get_memory_checkpointer(),
+        handlers=dict(web=lambda _: {}, academic=lambda _: {}),
+        checkpointer=InMemorySaver(),
     )
     paused = app.invoke(
         create_initial_state("RAG", max_iterations=1, requires_human_approval=True), config

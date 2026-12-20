@@ -4,15 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import pymupdf
 import pytest
 
-from src.rag.chunker import chunk_pages
-from src.rag.loader import load_document
-from src.rag.retriever import DocumentRetriever
-from src.rag.vector_store import FAISSVectorStore
 from src.tools.document_tools import (
     DocumentValidationError,
     export_report_docx,
@@ -25,23 +20,8 @@ from src.tools.python_executor import (
     profile_tabular_dataset,
     run_restricted_pandas_analysis,
 )
+from src.tools.rag import DocumentRetriever, FAISSVectorStore, chunk_pages, load_document
 from src.tools.web_search import score_source_credibility
-
-
-class _HashEmbedder:
-    """Deterministic lightweight bag-of-words embedder for offline tests."""
-
-    dim = 32
-
-    def embed_documents(self, texts: list[str]) -> np.ndarray:
-        return np.vstack([self.embed_query(t) for t in texts])
-
-    def embed_query(self, query: str) -> np.ndarray:
-        vec = np.zeros(self.dim, dtype=np.float32)
-        for token in query.lower().split():
-            vec[abs(hash(token)) % self.dim] += 1.0
-        norm = np.linalg.norm(vec)
-        return vec / norm if norm > 0 else vec
 
 
 def _create_sample_pdf(path: Path, text: str) -> Path:
@@ -101,6 +81,17 @@ def test_restricted_pandas_executor_and_profiler(tmp_path: Path) -> None:
         run_restricted_pandas_analysis(df, "result = df.__class__.__bases__")
 
 
+def test_dataset_profile_keeps_statistics_without_copying_text_values(tmp_path: Path) -> None:
+    path = tmp_path / "survey.csv"
+    path.write_text("name,score\nparticipant-one,10\nparticipant-two,20\n", encoding="utf-8")
+
+    profile = profile_tabular_dataset(path)
+
+    assert profile["columns"] == ["name", "score"]
+    assert profile["numeric_summary"]["score"]["mean"] == 15.0
+    assert "participant-" not in str(profile)
+
+
 @pytest.mark.parametrize(
     "code",
     [
@@ -141,7 +132,7 @@ def test_executor_supports_read_only_analysis():
         assert run_restricted_pandas_analysis(df, f"result = {expression}") == expected
 
 
-def test_rag_pipeline_pdf_chunking_faiss_and_persistence(tmp_path: Path) -> None:
+def test_rag_pipeline_pdf_chunking_faiss_and_persistence(tmp_path: Path, embedder) -> None:
     pdf_path = _create_sample_pdf(
         tmp_path / "rag_notes.pdf",
         "LangGraph uses typed StateGraph nodes and FAISS stores dense embeddings.",
@@ -156,7 +147,6 @@ def test_rag_pipeline_pdf_chunking_faiss_and_persistence(tmp_path: Path) -> None
     chunks = chunk_pages(pages, chunk_size=200, chunk_overlap=20)
     assert chunks[0].metadata["file_name"] == "rag_notes.pdf"
 
-    embedder = _HashEmbedder()
     retriever = DocumentRetriever(embedder=embedder, chunk_size=200, chunk_overlap=20)
     stats = retriever.ingest_files([pdf_path, txt_path])
     assert stats["chunks_added"] >= 2

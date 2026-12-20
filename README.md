@@ -1,115 +1,145 @@
-# Autonomous Multi-Agent Research & Intelligence System
+# Research Desk
 
-A modular, stateful, and verifiable **Multi-Agent Research & Intelligence System** built with **LangGraph**, **LangChain**, **FAISS**, **Sentence Transformers**, **Groq / Hugging Face**, and **Streamlit**.
+Research Desk helps you check a claim against documents, data, web pages and paper
+abstracts. The Assistant brings the findings together in a report with citations.
 
-Instead of a single-prompt chatbot wrapper, this system coordinates **ten specialized agents** over a shared typed `ResearchState` graph with parallel evidence collection, claim-level verification, contradiction detection, bounded self-correction loops, human-in-the-loop checkpoints, and structured report export (Markdown, PDF, DOCX).
+## Which screen should I use?
 
----
+| I want to… | Open | What I get |
+| --- | --- | --- |
+| Investigate a question across sources | **Assistant** | Findings with citations, limitations and an exportable report |
+| Find where a document says something | **Documents** | Matching passages with file names, page numbers and similarity scores |
+| Discover relevant studies | **Papers** | A combined list of arXiv and Semantic Scholar results with abstracts and links when available |
+| Explore a spreadsheet | **Data analysis** | A table preview, missing values, statistics, correlations and restricted Pandas calculations |
 
-## Core Architecture Overview
+**History** lists saved workflow steps by thread ID. **Settings** controls the model
+provider and keys. Attach files directly in **Assistant** when you want them in a
+report. Its document search is separate from the index on the Documents screen.
 
-1. **Query Understanding Agent** — Clarifies intent, domain, entities, constraints, and missing parameters.
-2. **Research Planning Agent** — Decomposes the query into parallelizable subtasks and dependencies.
-3. **Supervisor Agent** — Routes subtasks across execution workers, monitors retries, and enforces iteration bounds.
-4. **Knowledge Base / RAG Agent** — Retrieves grounded chunks with filename and page citations from uploaded PDF/TXT/MD documents via FAISS.
-5. **Web Research Agent** — Collects and filters live web sources via DuckDuckGo while preserving titles and URLs.
-6. **Academic Research Agent** — Queries arXiv and Semantic Scholar for abstracts, authors, methodologies, and publication metadata.
-7. **Data Analysis Agent** — Runs deterministic statistical analysis over CSV/Excel datasets via a restricted execution layer (Pandas/NumPy).
-8. **Evidence Verification Agent** — Maps claims to collected evidence, flags unsupported/outdated claims, and detects contradictions.
-9. **Critical Review Agent** — Independently audits findings for missing perspectives, weak comparisons, and research gaps.
-10. **Report Generation Agent** — Synthesizes verified findings into structured reports with citations and exports to Markdown, PDF, and DOCX.
+The Assistant has four presets. **All sources** lets the planner choose from files,
+data, web pages and papers. **Files only** limits it to attachments. **Web & papers**
+excludes attachments. **Quick overview** allows all sources with a smaller default
+budget for follow-up research.
 
-For detailed system design, see:
-- [docs/architecture.md](docs/architecture.md)
-- [docs/workflow.md](docs/workflow.md)
-- [docs/agent_responsibilities.md](docs/agent_responsibilities.md)
+## Run it
 
----
-
-## Technology Stack
-
-- **Orchestration:** LangGraph (`StateGraph`, conditional routing, reducers, SQLite checkpointer)
-- **LLM Integrations:** LangChain, Groq API (free-tier primary), Hugging Face Inference API (fallback)
-- **RAG & Embeddings:** PyMuPDF, `langchain-text-splitters`, `sentence-transformers` (`BAAI/bge-small-en-v1.5`), `faiss-cpu`
-- **External Research & Data:** DuckDuckGo Search, arXiv API, Semantic Scholar API, Pandas, NumPy
-- **Frontend & Export:** Streamlit, `fpdf2`, `python-docx`
-- **Validation & Testing:** Pydantic v2, Pytest, Ruff
-
-> **Hardware Profile Note:** Configured by default for laptops with **8 GB RAM** and **4 GB VRAM (e.g., GTX 1650)** by using API-hosted LLMs (Groq / HF) alongside lightweight CPU embeddings (`BAAI/bge-small-en-v1.5`) and `faiss-cpu`.
-
----
-
-## Project Structure
-
-```text
-Multiagent-Workflow/
-├── app/                      # Streamlit UI & modular frontend components
-│   ├── main.py
-│   └── components/
-├── src/
-│   ├── agents/               # 10 specialized agent modules
-│   ├── graph/                # ResearchState, graph nodes, routing, compiled workflow
-│   ├── tools/                # Web, academic, document, and restricted Python tools
-│   ├── rag/                  # Loader, chunker, embeddings, FAISS store, retriever
-│   ├── llm/                  # Provider-agnostic LLM factory and prompt templates
-│   ├── memory/               # Conversation-level LangGraph persistence
-│   ├── evaluation/           # Retrieval and answer grounding metrics
-│   └── utils/                # Structured logging and token/latency tracking
-├── tests/                    # Unit and integration tests (Pytest)
-├── data/                     # Local uploads, FAISS indexes, and report exports
-├── docs/                     # Architecture, workflow, and agent specifications
-├── .env.example
-├── .gitignore
-├── pyproject.toml
-├── requirements.txt
-└── uv.lock
-```
-
----
-
-## Quick Start (Local Development)
-
-### 1. Create and Activate Virtual Environment (`uv`)
+Use Python 3.11 or 3.12 and uv. Run these commands from the project root.
 
 ```powershell
-# Install dependencies into .venv and sync with uv.lock
-uv sync
-
-# Activate the virtual environment (Windows PowerShell)
-.\.venv\Scripts\Activate.ps1
-```
-
-### 2. Configure Environment Variables
-
-```powershell
-Copy-Item .env.example .env
-```
-
-Edit `.env` and add your free-tier `GROQ_API_KEY` (from [console.groq.com](https://console.groq.com)) and optionally `HUGGINGFACEHUB_API_TOKEN`.
-
-### 3. Run Tests
-
-```powershell
-uv run pytest
-```
-
-### 4. Run the Streamlit App (available in Milestone 9)
-
-```powershell
+uv sync --locked
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 uv run streamlit run app/main.py
 ```
 
----
+For model responses, set `GROQ_API_KEY` in your local `.env`. A Hugging Face token
+(`HUGGINGFACEHUB_API_TOKEN`) enables the alternate provider. Keep both keys private.
+With no keys, the app uses rules and marks the run as limited. Web and paper searches
+still need internet access. Document search downloads BGE-small on first use.
 
-## Development Roadmap
+## Try one question
 
-- [x] **Milestone 1:** Project foundation, environment setup, and architecture documentation
-- [x] **Milestone 2:** LangGraph `ResearchState`, Query Understanding, Planner, Supervisor, and mock routing tests
-- [x] **Milestone 3:** Document ingestion, Sentence Transformers embeddings, and FAISS RAG pipeline
-- [x] **Milestone 4:** Web Research & Academic Research agents with metadata preservation
-- [x] **Milestone 5:** Multi-agent parallel coordination, Data Analysis agent, bounded loops, and retries
-- [x] **Milestone 6:** Claim-level Evidence Verification, Contradiction Detection, and Critical Review loop
-- [x] **Milestone 7:** Report synthesis with citations and Markdown/PDF/DOCX export
-- [x] **Milestone 8:** SQLite conversation persistence and Human-in-the-Loop approval checkpoints
-- [x] **Milestone 9:** Streamlit multi-page research interface
-- [ ] **Milestone 10:** Retrieval/grounding evaluation, latency tracking, and end-to-end live demo
+The mean latency in the sample dataset is 20.0, calculated from 10, 20 and 30.
+
+1. In **Assistant**, choose **Files only** and attach [phase1_latency.csv](phase1_latency.csv).
+2. Ask **What is the mean latency?** Pandas calculates the answer from the CSV.
+3. To try two types of evidence, start a new question with both the CSV and this
+   README attached. Ask the same question. Compare the sentence above with the
+   independently calculated statistic under **Sources**. The README is a demo
+   statement about the same data, so it adds no independent measurements.
+4. Open **Run details** to see the plan, agent activity and unsupported claims.
+   Use **Export** to download Markdown, PDF or Word.
+
+The source setting controls which specialists run. If you configure a hosted LLM,
+the app can send the question and relevant evidence to that provider even in
+**Files only** mode. Use data you are allowed to share.
+
+## Read the code in this order
+
+1. Open [src/state.py](src/state.py). `ResearchState` is the shared dictionary.
+   Each node returns the keys it changes. A reducer tells LangGraph how to combine
+   answers that arrive in parallel.
+2. Open [src/workflow.py](src/workflow.py) and start at `build_workflow`.
+   `add_node` registers a function. `add_edge` connects two steps.
+   `add_conditional_edges` uses a function to choose the next step.
+3. Follow the ten roles below. Five can call a language model (understanding,
+   planning, verification, review and reporting). The supervisor uses Python rules
+   to select specialists. The four specialists can run in parallel and use tools
+   to collect passages, abstracts and calculated values.
+4. Open [app/assistant.py](app/assistant.py) to see the graph run from a chat message.
+   [app/main.py](app/main.py) handles navigation, [app/results.py](app/results.py)
+   displays the answer and [app/views.py](app/views.py) holds the other five screens.
+
+```text
+Question → Understand → Plan → Supervisor
+               ↑ ↓                ↓
+            Clarify       Files / Web / Papers / Data
+                                  ↓
+                            Collect evidence
+                                  ↓
+                   Plan ← Critic ← Verify → Report
+```
+
+| Agent | What to look for |
+| --- | --- |
+| [Query understanding](src/agents/planning.py) | `understand_query` identifies the intent and any missing details. |
+| [Research planner](src/agents/planning.py) | `make_plan` builds tasks for the available sources. |
+| [Supervisor](src/agents/planning.py) | `supervise` picks the agents for this round. Each `Send` starts one branch. |
+| [Document search](src/agents/specialists.py) | `search_documents` uses [FAISS](src/tools/rag.py) to find passages with page numbers. |
+| [Web research](src/agents/specialists.py) | `search_web` filters [DuckDuckGo results](src/tools/web_search.py). |
+| [Academic research](src/agents/specialists.py) | `search_papers` collects [arXiv and Semantic Scholar abstracts](src/tools/academic_search.py). |
+| [Data analysis](src/agents/specialists.py) | `analyze_data` computes [Pandas statistics](src/tools/python_executor.py). |
+| [Verification](src/agents/verification.py) | `verify` checks the topic, claim text and citation against the original evidence. |
+| [Critic](src/agents/critic.py) | `review` records gaps for the next planning round. The iteration limit stops the loop. |
+| [Report](src/agents/report.py) | `write_report` uses supported claims and discloses limitations. |
+
+### Follow the same example without Streamlit
+
+Run this from the project root after syncing dependencies. This example uses no
+provider keys when you leave them blank in your environment and `.env`.
+
+```python
+from src.state import create_initial_state
+from src.workflow import build_workflow
+
+question = create_initial_state(
+    "What is the mean latency?",
+    uploaded_documents=[{"file_path": "phase1_latency.csv", "file_type": "csv"}],
+    allowed_agents=["data_analysis"],
+    max_iterations=1,
+)
+graph = build_workflow()
+result = graph.invoke(question)
+print(result["verified_claims"])
+print(result["completion_status"])
+```
+
+## Important behavior
+
+- [SQLite checkpoints](src/memory.py) save research steps by thread. A new question
+  clears prior evidence. A clarification resumes the existing question with
+  `Command(resume=...)`. A refinement keeps evidence from the current question.
+- [Model setup](src/llm.py) tries one provider at a time and validates its answer
+  before accepting it. An invalid answer triggers the next attempt. [Prompts](src/prompts.py) define what each model call does.
+- Verification checks source support. It cannot establish whether a source is true.
+  A failed run cannot be downloaded from the app.
+- Custom calculations accept one assignment such as
+  `result = df['latency'].mean()`. The evaluator permits selected in-memory operations.
+- [File handling](src/tools/document_tools.py) validates uploads and creates report
+  files. Local data folders are created when needed. The embedding model loads
+  on demand and defaults to CPU. Each document index has its own passages.
+- [Metrics](src/metrics.py) covers citations, retrieval quality and optional token tracking.
+
+## Check your changes
+
+```powershell
+uv run pytest
+uv run ruff check .
+uv run ruff format --check .
+```
+
+Tests use local fixtures and disable model credentials. Start with
+[the workflow tests](tests/test_graph_workflow.py) for routing examples and
+[the verification tests](tests/test_grounding_and_reports.py) for evidence checks.
+The dependency list lives in `pyproject.toml` and exact versions in `uv.lock`.
+If a hosting service requires a pip file, generate it with
+`uv export --locked --no-dev --no-hashes -o requirements.txt`.

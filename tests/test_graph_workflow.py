@@ -5,14 +5,13 @@ from __future__ import annotations
 import pytest
 from langgraph.types import Send
 
-from src.graph.nodes import AgentHandlers
-from src.graph.routing import (
+from src.state import create_initial_state, merge_sources
+from src.workflow import (
+    build_workflow,
     route_after_query_understanding,
     route_after_verification,
     route_from_supervisor,
 )
-from src.graph.state import create_initial_state, merge_sources
-from src.graph.workflow import build_workflow
 
 
 def _stub_specialist(agent_key: str, bucket: str):
@@ -34,15 +33,14 @@ def _stub_specialist(agent_key: str, bucket: str):
     return _fn
 
 
-def _mock_handlers(**overrides) -> AgentHandlers:
+def _mock_handlers(**overrides) -> dict:
     defaults = {
         "knowledge": _stub_specialist("knowledge", "rag_evidence"),
         "web": _stub_specialist("web", "web_evidence"),
         "academic": _stub_specialist("academic", "academic_evidence"),
         "data_analysis": _stub_specialist("data_analysis", "data_analysis_results"),
     }
-    defaults.update(overrides)
-    return AgentHandlers(**defaults)
+    return {**defaults, **overrides}
 
 
 def test_create_initial_state_validates_bounds() -> None:
@@ -189,10 +187,10 @@ def test_critic_failure_still_consumes_iteration_budget():
 
 
 def test_missing_specialist_never_invents_sources(monkeypatch):
-    from src.agents import web_research_agent
+    from src.agents import specialists
 
-    monkeypatch.delattr(web_research_agent, "run")
-    app = build_workflow(handlers=AgentHandlers(academic=lambda _: {}))
+    monkeypatch.setattr(specialists, "search_web", None)
+    app = build_workflow(handlers=dict(academic=lambda _: {}))
     result = app.invoke(create_initial_state("Query about whales", max_iterations=1))
     assert not result["sources"] and not result["web_evidence"]
     assert not result["verified_claims"]
@@ -214,3 +212,35 @@ def test_critical_agent_failure_is_visible_and_cannot_publish_findings(agent):
     if agent == "verification":
         assert result["verified_claims"] == []
         assert "No verified findings" in result["final_answer"]
+
+
+def test_files_only_uses_the_available_slot_for_data(monkeypatch):
+    from src.agents.planning import supervise
+
+    monkeypatch.setenv("MAX_PARALLEL_TASKS", "1")
+    state = create_initial_state("Average latency", allowed_agents=["knowledge", "data_analysis"])
+    state["research_plan"] = [
+        {"agent": "web"},
+        {"agent": "knowledge", "dependencies": ["unavailable"]},
+        {"agent": "data_analysis"},
+    ]
+    assert supervise(state)["selected_agents"] == ["data_analysis"]
+
+
+def test_workflow_can_start_with_empty_data_folder(tmp_path, monkeypatch):
+    from src.memory import get_sqlite_checkpointer, make_thread_config
+
+    db = tmp_path / "data" / "checkpoints.sqlite"
+    monkeypatch.setenv("CHECKPOINT_DB_PATH", str(db))
+    saver = get_sqlite_checkpointer()
+    try:
+        app = build_workflow(checkpointer=saver)
+        state = create_initial_state(
+            "Analyze my dataset", allowed_agents=["data_analysis"], max_iterations=1
+        )
+        result = app.invoke(state, make_thread_config("fresh"))
+        assert db.is_file()
+        assert result["sources"] == []
+        assert "No verified findings" in result["final_answer"]
+    finally:
+        saver.conn.close()

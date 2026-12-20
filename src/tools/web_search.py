@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from datetime import UTC, datetime
-from typing import Protocol
 from urllib.parse import urlparse
 
 import httpx
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
 
-from src.utils.logging_config import get_logger
-
-logger = get_logger("tools.web_search")
+logger = logging.getLogger(__name__)
 
 _HIGH_TRUST_TLDS = (".gov", ".edu", ".ac.uk", ".gov.uk")
 _TRUSTED_DOMAINS = (
@@ -47,13 +45,6 @@ class WebSearchResult(BaseModel):
     retrieved_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
-class WebSearchProvider(Protocol):
-    """Protocol allowing web search backends to be swapped cleanly."""
-
-    def search(self, query: str, *, max_results: int = 5) -> list[WebSearchResult]:
-        ...
-
-
 def score_source_credibility(url: str, title: str = "") -> tuple[float, list[str]]:
     """Compute a transparent, heuristic credibility score in ``[0.0, 1.0]``."""
     parsed = urlparse(url)
@@ -68,10 +59,10 @@ def score_source_credibility(url: str, title: str = "") -> tuple[float, list[str
         score -= 0.1
         reasons.append("Non-HTTPS URL")
 
-    if any(domain.endswith(tld) for tld in _HIGH_TRUST_TLDS):
+    if domain.endswith(_HIGH_TRUST_TLDS):
         score += 0.3
         reasons.append("Official government/academic TLD")
-    elif any(trusted in domain for trusted in _TRUSTED_DOMAINS):
+    elif any(domain == site or domain.endswith("." + site) for site in _TRUSTED_DOMAINS):
         score += 0.25
         reasons.append("Recognized technical/reference domain")
     elif any(low in domain for low in _LOW_SIGNAL_DOMAINS):
@@ -122,70 +113,51 @@ def fetch_page_text(
         return ""
 
 
-class DuckDuckGoWebSearchProvider:
-    """Free-tier DuckDuckGo search adapter with optional page extraction."""
+def search_duckduckgo(
+    query: str, *, max_results=5, fetch_content=True, timeout_seconds=None, max_content_chars=2500
+) -> list[WebSearchResult]:
+    """Search DuckDuckGo and use the snippet if the page cannot be read."""
+    from ddgs import DDGS
+    from ddgs.exceptions import DDGSException
 
-    def __init__(
-        self,
-        *,
-        fetch_content: bool = True,
-        timeout_seconds: float | None = None,
-        max_content_chars: int = 2500,
-    ) -> None:
-        self.fetch_content = fetch_content
-        self.timeout_seconds = timeout_seconds
-        self.max_content_chars = max_content_chars
-
-    def search(self, query: str, *, max_results: int = 5) -> list[WebSearchResult]:
-        from ddgs import DDGS
-        from ddgs.exceptions import DDGSException
-
-        cleaned_query = query.strip()
-        if not cleaned_query:
+    if not query.strip():
+        return []
+    try:
+        with DDGS() as client:
+            raw_results = list(client.text(query.strip(), max_results=max_results))
+    except DDGSException as exc:
+        if "no results" in str(exc).lower():
             return []
+        raise
 
-        raw_results: list[dict[str, str]] = []
-        try:
-            with DDGS() as ddgs:
-                for item in ddgs.text(cleaned_query, max_results=max_results):
-                    if isinstance(item, dict):
-                        raw_results.append(item)
-        except DDGSException as exc:
-            if "no results" in str(exc).lower():
-                logger.info("Web search returned no results for query %r.", cleaned_query)
-                return []
-            raise
+    results = []
+    for idx, item in enumerate(raw_results, start=1):
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("href") or item.get("url") or "").strip()
+        title = str(item.get("title") or "").strip()
+        snippet = str(item.get("body") or item.get("snippet") or "").strip()
+        if not url:
+            continue
 
-        results: list[WebSearchResult] = []
-        for idx, item in enumerate(raw_results, start=1):
-            url = str(item.get("href") or item.get("url") or "").strip()
-            title = str(item.get("title") or "").strip()
-            snippet = str(item.get("body") or item.get("snippet") or "").strip()
-            if not url:
-                continue
-
-            domain = urlparse(url).netloc.lower()
-            score, reasons = score_source_credibility(url, title)
-            content = (
-                fetch_page_text(
-                    url,
-                    timeout_seconds=self.timeout_seconds,
-                    max_chars=self.max_content_chars,
-                )
-                if self.fetch_content
-                else ""
+        domain = urlparse(url).netloc.lower()
+        score, reasons = score_source_credibility(url, title)
+        content = ""
+        if fetch_content:
+            content = fetch_page_text(
+                url, timeout_seconds=timeout_seconds, max_chars=max_content_chars
             )
 
-            results.append(
-                WebSearchResult(
-                    source_id=f"web_{idx}_{abs(hash(url)) % 10000}",
-                    title=title or url,
-                    url=url,
-                    snippet=snippet,
-                    content=content or snippet,
-                    domain=domain,
-                    credibility_score=score,
-                    credibility_reasons=reasons,
-                )
+        results.append(
+            WebSearchResult(
+                source_id=f"web_{idx}_{abs(hash(url)) % 10000}",
+                title=title or url,
+                url=url,
+                snippet=snippet,
+                content=content or snippet,
+                domain=domain,
+                credibility_score=score,
+                credibility_reasons=reasons,
             )
-        return results
+        )
+    return results
