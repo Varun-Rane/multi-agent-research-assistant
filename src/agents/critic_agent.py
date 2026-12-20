@@ -8,11 +8,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from src.graph.state import ResearchState
-from src.llm.model import LLMProviderError, get_llm_with_fallback
-from src.llm.prompts import build_agent_prompt
-from src.utils.logging_config import get_logger
-
-logger = get_logger("agents.critic_agent")
+from src.llm.model import invoke_agent_llm
 
 
 class CriticReviewSchema(BaseModel):
@@ -39,9 +35,7 @@ def _deterministic_critique(state: ResearchState) -> CriticReviewSchema:
 
     weak = [str(u.get("claim", "")) for u in unsupported if u.get("claim")]
     fairness = [str(c.get("description", "")) for c in contradictions if c.get("description")]
-    followups = [
-        f"Resolve unsupported claim: {claim[:120]}" for claim in weak[:3]
-    ] + [
+    followups = [f"Resolve unsupported claim: {claim[:120]}" for claim in weak[:3]] + [
         f"Reconcile contradiction: {desc[:120]}" for desc in fairness[:2]
     ]
     if not followups:
@@ -60,36 +54,24 @@ def run(state: ResearchState, *, llm: Any = None) -> dict[str, Any]:
     """Critically audit collected evidence and propose concrete next-iteration gaps."""
     next_iter = int(state.get("research_iteration", 0)) + 1
 
-    review: CriticReviewSchema | None = None
-    active_llm = llm
-    if active_llm is None:
-        try:
-            active_llm = get_llm_with_fallback(tier="primary", temperature=0.2)
-        except LLMProviderError:
-            active_llm = None
-
-    if active_llm is not None:
-        try:
-            prompt = build_agent_prompt(
-                "critic",
-                "Structured Query: {structured_query}\n"
-                "Verified Claims: {verified}\n"
-                "Unsupported Claims: {unsupported}\n"
-                "Contradictions: {contradictions}\n"
-                "Sources Count: {sources_count}",
-            )
-            structured = active_llm.with_structured_output(CriticReviewSchema)
-            review = (prompt | structured).invoke(
-                {
-                    "structured_query": json.dumps(state.get("structured_query") or {}),
-                    "verified": json.dumps((state.get("verified_claims") or [])[:10]),
-                    "unsupported": json.dumps((state.get("unsupported_claims") or [])[:10]),
-                    "contradictions": json.dumps((state.get("contradictions") or [])[:10]),
-                    "sources_count": len(state.get("sources") or []),
-                }
-            )
-        except Exception as exc:
-            logger.warning("LLM critical review failed (%s); using deterministic critique.", exc)
+    review, event = invoke_agent_llm(
+        "critic",
+        "Structured Query: {structured_query}\nVerified Claims: {verified}\n"
+        "Unsupported Claims: {unsupported}\nContradictions: {contradictions}\n"
+        "Sources Count: {sources_count}",
+        {
+            "structured_query": json.dumps(state.get("structured_query") or {}),
+            "verified": json.dumps((state.get("verified_claims") or [])[:10]),
+            "unsupported": json.dumps((state.get("unsupported_claims") or [])[:10]),
+            "contradictions": json.dumps((state.get("contradictions") or [])[:10]),
+            "sources_count": len(state.get("sources") or []),
+        },
+        tier="primary",
+        temperature=0.2,
+        schema=CriticReviewSchema,
+        fallback="Used rule-based critique.",
+        llm=llm,
+    )
 
     if review is None:
         review = _deterministic_critique(state)
@@ -108,8 +90,7 @@ def run(state: ResearchState, *, llm: Any = None) -> dict[str, Any]:
         "completion_status": "reviewing",
         "agent_execution_results": [
             {
-                "agent": "critic",
-                "status": "completed",
+                **event,
                 "iteration": next_iter,
                 "followups_count": len(review.recommended_followups),
             }

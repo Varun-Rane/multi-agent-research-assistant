@@ -11,27 +11,6 @@ import pandas as pd
 
 from src.tools.document_tools import ALLOWED_DATA_EXTENSIONS, validate_uploaded_file
 
-_FORBIDDEN_NAMES = frozenset(
-    {
-        "__import__",
-        "eval",
-        "exec",
-        "compile",
-        "open",
-        "input",
-        "globals",
-        "locals",
-        "vars",
-        "dir",
-        "getattr",
-        "setattr",
-        "delattr",
-        "breakpoint",
-        "exit",
-        "quit",
-    }
-)
-
 
 class RestrictedExecutionError(ValueError):
     """Raised when analysis code violates the restricted AST security policy."""
@@ -39,9 +18,7 @@ class RestrictedExecutionError(ValueError):
 
 def load_tabular_dataset(file_path: str | Path) -> pd.DataFrame:
     """Validate and load a CSV or Excel dataset into a Pandas DataFrame."""
-    validated = validate_uploaded_file(
-        file_path, allowed_extensions=ALLOWED_DATA_EXTENSIONS
-    )
+    validated = validate_uploaded_file(file_path, allowed_extensions=ALLOWED_DATA_EXTENSIONS)
     ext = validated.suffix.lower()
     if ext == ".csv":
         return pd.read_csv(validated)
@@ -107,59 +84,113 @@ def profile_tabular_dataset(
     }
 
 
-def _validate_ast(tree: ast.AST) -> None:
-    """Reject imports, dunder attribute access, and unsafe builtins."""
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal)):
-            raise RestrictedExecutionError("Import and scope statements are forbidden.")
-        if isinstance(node, ast.Name) and node.id in _FORBIDDEN_NAMES:
-            raise RestrictedExecutionError(f"Use of forbidden identifier '{node.id}'.")
-        if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
-            raise RestrictedExecutionError(
-                f"Dunder attribute access '{node.attr}' is forbidden."
-            )
+# Only expose operations with known in-memory semantics. In particular, never
+# hand a snippet a live module, a callable, or an arbitrary attribute.
+_METHODS = {
+    "abs",
+    "count",
+    "describe",
+    "dropna",
+    "head",
+    "isna",
+    "max",
+    "mean",
+    "median",
+    "min",
+    "mode",
+    "notna",
+    "nunique",
+    "round",
+    "std",
+    "sum",
+    "tail",
+    "to_dict",
+    "tolist",
+    "value_counts",
+    "var",
+}
+_FUNCTIONS = {
+    "abs": abs,
+    "float": float,
+    "int": int,
+    "len": len,
+    "round": round,
+    "max": max,
+    "min": min,
+    "sum": sum,
+    "np.mean": np.mean,
+    "np.median": np.median,
+    "np.std": np.std,
+    "np.min": np.min,
+    "np.max": np.max,
+    "np.sum": np.sum,
+    "np.var": np.var,
+    "pd.isna": pd.isna,
+    "pd.notna": pd.notna,
+}
+
+
+def _evaluate(node: ast.expr, df: pd.DataFrame) -> Any:
+    """Interpret the supported expression grammar, rejecting everything else."""
+    if isinstance(node, ast.Name) and node.id == "df":
+        return df
+    if isinstance(node, ast.Subscript):
+        table = _evaluate(node.value, df)
+        if isinstance(table, pd.DataFrame):
+            columns = node.slice.elts if isinstance(node.slice, ast.List) else [node.slice]
+            names = []
+            for column in columns:
+                if not isinstance(column, ast.Constant) or not isinstance(column.value, str):
+                    raise RestrictedExecutionError("Use literal column names.")
+                names.append(column.value)
+            if len(names) != len(set(names)):
+                raise RestrictedExecutionError("Select each column only once.")
+            return table[names if isinstance(node.slice, ast.List) else names[0]]
+    if isinstance(node, ast.Attribute) and node.attr in {"shape", "size", "columns", "dtypes"}:
+        obj = _evaluate(node.value, df)
+        if isinstance(obj, pd.DataFrame) or (
+            isinstance(obj, pd.Series) and node.attr in {"shape", "size"}
+        ):
+            return getattr(obj, node.attr)
+    if isinstance(node, ast.Call) and not node.keywords:
+        func = node.func
+        if isinstance(func, ast.Name):
+            name = func.id
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            name = f"{func.value.id}.{func.attr}"
+        else:
+            name = ""
+        if name in _FUNCTIONS and len(node.args) == 1:
+            return _FUNCTIONS[name](_evaluate(node.args[0], df))
+        if isinstance(func, ast.Attribute) and func.attr in _METHODS:
+            obj = _evaluate(func.value, df)
+            if isinstance(obj, (pd.Series, pd.DataFrame)):
+                # Resolve on the class so a column name cannot supply a callable.
+                method = getattr(type(obj), func.attr, None)
+                if method is None:
+                    raise RestrictedExecutionError("Unsupported method for this value.")
+                if not node.args:
+                    return method(obj)
+                if func.attr in {"head", "tail", "round"} and len(node.args) == 1:
+                    arg = node.args[0]
+                    if isinstance(arg, ast.Constant) and type(arg.value) is int:
+                        return method(obj, arg.value)
+    raise RestrictedExecutionError("Unsupported analysis expression or arguments.")
 
 
 def run_restricted_pandas_analysis(df: pd.DataFrame, code: str) -> Any:
-    """Execute AST-validated Pandas/NumPy expressions on a DataFrame copy.
-
-    The snippet must assign its output to ``result``. No OS, filesystem,
-    network, or import capabilities are exposed.
-    """
+    """Evaluate one result assignment using a small in-memory Pandas expression grammar."""
+    if len(code) > 2048:
+        raise RestrictedExecutionError("Analysis expression is too long.")
     try:
         tree = ast.parse(code, mode="exec")
-    except SyntaxError as exc:
-        raise RestrictedExecutionError(f"Invalid analysis syntax: {exc}") from exc
+    except (SyntaxError, RecursionError, ValueError) as exc:
+        raise RestrictedExecutionError("Invalid analysis syntax.") from exc
 
-    _validate_ast(tree)
-
-    safe_builtins: dict[str, Any] = {
-        "len": len,
-        "min": min,
-        "max": max,
-        "sum": sum,
-        "round": round,
-        "sorted": sorted,
-        "abs": abs,
-        "list": list,
-        "dict": dict,
-        "tuple": tuple,
-        "set": set,
-        "int": int,
-        "float": float,
-        "str": str,
-        "bool": bool,
-        "range": range,
-        "enumerate": enumerate,
-        "zip": zip,
-    }
-    namespace: dict[str, Any] = {
-        "__builtins__": safe_builtins,
-        "df": df.copy(),
-        "pd": pd,
-        "np": np,
-        "result": None,
-    }
-    compiled = compile(tree, filename="<restricted_pandas>", mode="exec")
-    exec(compiled, namespace, namespace)  # noqa: S102
-    return namespace.get("result")
+    if sum(1 for _ in ast.walk(tree)) > 100:
+        raise RestrictedExecutionError("Analysis expression is too complex.")
+    match tree.body:
+        case [ast.Assign(targets=[ast.Name(id="result")], value=expression)]:
+            return _evaluate(expression, df.copy())
+        case _:
+            raise RestrictedExecutionError("Expected one assignment to result.")

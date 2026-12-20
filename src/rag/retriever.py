@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,7 @@ class DocumentRetriever:
         self.chunk_overlap = chunk_overlap
         self.store = FAISSVectorStore(embedder=self.embedder)
 
-    def ingest_files(self, file_paths: list[str | Path]) -> dict[str, Any]:
+    def ingest_files(self, file_paths: Sequence[str | Path]) -> dict[str, Any]:
         """Load, chunk, and index multiple uploaded documents."""
         indexed_files: list[str] = []
         failed_files: list[dict[str, str]] = []
@@ -47,8 +48,8 @@ class DocumentRetriever:
                 total_chunks += added
                 indexed_files.append(Path(path).name)
             except Exception as exc:
-                logger.warning("Failed ingesting %s: %s", path, exc)
-                failed_files.append({"file": str(path), "error": str(exc)})
+                logger.warning("Failed ingesting %s (%s).", Path(path).name, type(exc).__name__)
+                failed_files.append({"file": Path(path).name, "error": type(exc).__name__})
 
         return {
             "indexed_files": indexed_files,

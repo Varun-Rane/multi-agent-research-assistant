@@ -70,14 +70,14 @@ This system implements **ten specialized agents**, each with a focused contract,
 - **Writes:** `data_analysis_results`, `sources`, `agent_execution_results`.
 
 ## Agent 8: Evidence Verification Agent (`src/agents/verification_agent.py`)
-- **Mode:** Hybrid deterministic citation/overlap checks + LLM NLI-style claim verification.
+- The verifier checks extractive claims against registered passages and computed facts. It can use a structured LLM review to select claims and flag contradictions.
 - **Responsibilities:**
   - Extract factual claims from collected evidence.
   - Map each claim to supporting/conflicting source IDs.
   - Classify claims as `verified`, `partially_supported`, or `unsupported`.
   - Detect cross-source contradictions and flag stale/outdated claims.
   - Signal whether collected evidence is sufficient or requires further research.
-- **Note:** Verification outputs are heuristic AI assessments with explicit source trails—not mathematical guarantees.
+- A verified claim matches relevant material in a cited source. Source accuracy still requires independent review.
 - **Reads:** `rag_evidence`, `web_evidence`, `academic_evidence`, `data_analysis_results`, `sources`.
 - **Writes:** `verified_claims`, `unsupported_claims`, `contradictions`, `current_route`.
 

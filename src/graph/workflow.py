@@ -14,7 +14,7 @@ from src.graph.routing import (
     route_after_verification,
     route_from_supervisor,
 )
-from src.graph.state import ResearchState
+from src.graph.state import ResearchState, start_research
 from src.utils.logging_config import get_logger
 
 logger = get_logger("graph.workflow")
@@ -35,13 +35,15 @@ def build_workflow(
         Compiled LangGraph application ready for ``.invoke(...)`` or ``.stream(...)``.
     """
     nodes = build_nodes(handlers)
-    graph = StateGraph(ResearchState)
+    graph = StateGraph[Any](ResearchState)
 
     for node_name, node_fn in nodes.items():
         graph.add_node(node_name, node_fn)
 
     # Entry & Query Understanding
-    graph.add_edge(START, "query_understanding")
+    graph.add_node("start_research", start_research)
+    graph.add_edge(START, "start_research")
+    graph.add_edge("start_research", "query_understanding")
     graph.add_conditional_edges(
         "query_understanding",
         route_after_query_understanding,

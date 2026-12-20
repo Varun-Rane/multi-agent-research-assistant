@@ -6,13 +6,9 @@ from pathlib import Path
 from typing import Any
 
 from src.graph.state import ResearchState
-from src.llm.model import LLMProviderError, get_llm_with_fallback
-from src.llm.prompts import build_agent_prompt
+from src.llm.model import invoke_agent_llm
 from src.rag.retriever import DocumentRetriever
 from src.tools.document_tools import ALLOWED_DOCUMENT_EXTENSIONS
-from src.utils.logging_config import get_logger
-
-logger = get_logger("agents.knowledge_agent")
 
 
 def _extract_document_paths(uploaded_documents: list[dict[str, Any]]) -> list[Path]:
@@ -69,37 +65,31 @@ def run(
             "agent_execution_results": [
                 {
                     "agent": "knowledge",
-                    "status": "completed",
+                    "status": "failed" if ingest_stats.get("failed_files") else "completed",
+                    "reason": "Document indexing failed."
+                    if ingest_stats.get("failed_files")
+                    else "No matching passages.",
                     "chunks_retrieved": 0,
                     "failed_files": ingest_stats.get("failed_files", []),
                 }
             ],
         }
 
-    grounded_summary = ""
-    active_llm = llm
-    if active_llm is None:
-        try:
-            active_llm = get_llm_with_fallback(tier="fast", temperature=0.0)
-        except LLMProviderError:
-            active_llm = None
-
-    if active_llm is not None:
-        try:
-            context_blocks = [
-                f"[{c['source_id']}] ({c['file_name']}, p. {c['page']}): {c['text']}"
-                for c in chunks
-            ]
-            prompt = build_agent_prompt(
-                "knowledge",
-                "Question: {query}\n\nRetrieved Context:\n{context}",
-            )
-            msg = (prompt | active_llm).invoke(
-                {"query": query, "context": "\n\n".join(context_blocks)}
-            )
-            grounded_summary = str(getattr(msg, "content", msg)).strip()
-        except Exception as exc:
-            logger.warning("Knowledge Agent LLM synthesis failed (%s).", exc)
+    context_blocks = [
+        f"[{c['source_id']}] ({c['file_name']}, p. {c['page']}): {c['text']}" for c in chunks
+    ]
+    grounded_summary, event = invoke_agent_llm(
+        "knowledge",
+        "Question: {query}\n\nRetrieved Context:\n{context}",
+        {"query": query, "context": "\n\n".join(context_blocks)},
+        tier="fast",
+        temperature=0.0,
+        fallback="Kept the document excerpts without synthesis.",
+        llm=llm,
+    )
+    if ingest_stats.get("failed_files"):
+        event["status"] = "degraded"
+        event["reason"] = (event.get("reason", "") + " Some documents failed to index.").strip()
 
     evidence_items: list[dict[str, Any]] = []
     sources: list[dict[str, Any]] = []
@@ -122,8 +112,7 @@ def run(
         "sources": sources,
         "agent_execution_results": [
             {
-                "agent": "knowledge",
-                "status": "completed",
+                **event,
                 "chunks_retrieved": len(chunks),
                 "indexed_files": ingest_stats.get("indexed_files", []),
                 "failed_files": ingest_stats.get("failed_files", []),

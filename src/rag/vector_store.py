@@ -22,7 +22,7 @@ class FAISSVectorStore:
 
     def __init__(self, embedder: EmbeddingProvider) -> None:
         self.embedder = embedder
-        self.index: faiss.IndexFlatIP | None = None
+        self.index: faiss.Index | None = None
         self.chunks: list[DocumentChunk] = []
 
     @property
@@ -45,9 +45,7 @@ class FAISSVectorStore:
         if self.index is None:
             self.index = faiss.IndexFlatIP(dim)
         elif self.index.d != dim:
-            raise ValueError(
-                f"Embedding dimension mismatch: index={self.index.d}, incoming={dim}"
-            )
+            raise ValueError(f"Embedding dimension mismatch: index={self.index.d}, incoming={dim}")
 
         self.index.add(vectors)
         self.chunks.extend(chunks)
@@ -93,17 +91,13 @@ class FAISSVectorStore:
         return out_dir
 
     @classmethod
-    def load(
-        cls, directory: str | Path, embedder: EmbeddingProvider
-    ) -> FAISSVectorStore:
+    def load(cls, directory: str | Path, embedder: EmbeddingProvider) -> FAISSVectorStore:
         """Load a previously saved FAISS index and chunk metadata."""
         in_dir = Path(directory)
         index_path = in_dir / "index.faiss"
         chunks_path = in_dir / "chunks.json"
         if not index_path.is_file() or not chunks_path.is_file():
-            raise FileNotFoundError(
-                f"Missing index.faiss or chunks.json in {in_dir}"
-            )
+            raise FileNotFoundError(f"Missing index.faiss or chunks.json in {in_dir}")
 
         store = cls(embedder=embedder)
         store.index = faiss.read_index(str(index_path))

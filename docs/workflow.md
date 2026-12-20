@@ -6,11 +6,12 @@ The LangGraph `StateGraph` orchestrates research through sequential planning, pa
 
 ```mermaid
 flowchart TD
-    Start(["USER QUERY"]) --> QU["1. Query Understanding Agent"]
+    Start(["USER QUERY"]) --> Init["Reset run-specific state"]
+    Init --> QU["1. Query Understanding Agent"]
     QU -->|"Clarification Needed"| HITL_Clarify(["Human Clarification / Interrupt"])
     HITL_Clarify --> QU
     QU -->|"Structured Query Ready"| RP["2. Research Planning Agent"]
-    RP -->|"Optional Plan Approval"| Sup["3. Supervisor Agent"]
+    RP --> Sup["3. Supervisor Agent"]
 
     Sup -->|"Parallel / Conditional Dispatch"| RAG["4. Knowledge Base / RAG Agent"]
     Sup -->|"Parallel / Conditional Dispatch"| Web["5. Web Research Agent"]
@@ -51,21 +52,26 @@ flowchart TD
 
 ### Phase 3: Verification & Self-Correction Loop
 6. **Evidence Verification (`verification_agent`):**
-   - Extracts candidate claims from collected evidence.
-   - Cross-references each claim against retrieved sources.
-   - Classifies claims as `verified`, `partially_supported`, or `unsupported`.
-   - Detects contradictions across sources (e.g., conflicting statistics or dates) and flags potentially outdated claims.
+   - Checks for a registered source and query terms in original document passages, web content, paper abstracts, or computed dataset facts. Specialist summaries alone cannot establish support.
+   - Requires the claim to match a relevant passage from each retained citation, including units and numbers. This applies to both LLM and deterministic verification. Exact matching can miss paraphrases, and shared terms cannot establish factual accuracy.
+   - Keeps partial and dated findings in `unsupported_claims` with their status and rationale. They do not count as verified. Model-reported contradictions require two traceable sources.
 7. **Sufficiency Gate (`route_after_verification`):**
    - Checks whether core subtasks have sufficient verified support and zero unresolved critical contradictions.
    - **If insufficient** and `research_iteration < max_iterations`: routes to **Critical Review Agent** (`critic_agent`), which identifies missing perspectives, biased comparisons, and concrete follow-up queries, then loops back to **Research Planner** with `research_iteration + 1`.
    - **If sufficient** or `research_iteration >= max_iterations`: proceeds to synthesis and report generation (explicitly disclosing any remaining gaps if the iteration cap was reached).
 
 ### Phase 4: Synthesis & Report Export
-8. **Report Generation (`report_agent`):** Synthesizes verified findings into a structured report (Executive Summary, Key Findings, Comparison Tables, Contradictions & Limitations, Verified References), renders Markdown, and optionally exports PDF and DOCX artifacts.
+8. **Report generation** uses verified claims and their sources. Without verified findings it skips generative synthesis. Missing or invalid report citations trigger the deterministic template. Warnings appear in the report before export and in the Streamlit diagnostics.
+
+| Final `completion_status` | Meaning |
+| --- | --- |
+| `completed` | Verified findings were available and synthesis finished without a recorded fallback or unresolved issue. |
+| `degraded` | A fallback ran, coverage was incomplete, or verification found insufficient support. Check the limitations before relying on the report. |
+| `failed` | The report node failed, or an agent failed and no verified findings were available. |
 
 ---
 
 ## 3. Human-in-the-Loop (HITL) & Persistence
 
 - **Checkpointing:** Every state transition is persisted via `SqliteSaver` (`src/memory/checkpointer.py`) keyed by `thread_id`, enabling session reload and research history replay.
-- **Approval Gates:** High-impact or sensitive operations (clarifying ambiguous queries, approving large multi-source research plans, or executing optional dataset code/exports) can pause via LangGraph `interrupt()` and resume cleanly once the user confirms in Streamlit.
+- With clarification enabled, an ambiguous request pauses via `interrupt()`. Resume with `Command(resume=...)` on the same thread. Start a separate request with `create_initial_state(...)` to supply the current query, uploads and conversation history.

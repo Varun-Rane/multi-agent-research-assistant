@@ -6,12 +6,8 @@ import os
 from typing import Any
 
 from src.graph.state import ResearchState
-from src.llm.model import LLMProviderError, get_llm_with_fallback
-from src.llm.prompts import build_agent_prompt
+from src.llm.model import invoke_agent_llm
 from src.tools.academic_search import CombinedAcademicSearch
-from src.utils.logging_config import get_logger
-
-logger = get_logger("agents.academic_agent")
 
 
 def _task_query_for(state: ResearchState) -> str:
@@ -39,38 +35,31 @@ def run(
             "agent_execution_results": [
                 {
                     "agent": "academic",
-                    "status": "completed",
+                    "status": "failed" if warnings else "completed",
+                    "reason": "Academic search failed." if warnings else "No papers found.",
                     "papers_found": 0,
                     "warnings": warnings,
                 }
             ],
         }
 
-    academic_summary = ""
-    active_llm = llm
-    if active_llm is None:
-        try:
-            active_llm = get_llm_with_fallback(tier="fast", temperature=0.1)
-        except LLMProviderError:
-            active_llm = None
-
-    if active_llm is not None:
-        try:
-            abstracts = [
-                f"[{p.source_id}] {p.title} ({p.published or p.year}) — "
-                f"Authors: {', '.join(p.authors[:4])}\nAbstract: {p.abstract[:900]}"
-                for p in papers
-            ]
-            prompt = build_agent_prompt(
-                "academic",
-                "Research Query: {query}\n\nPapers:\n{papers}",
-            )
-            msg = (prompt | active_llm).invoke(
-                {"query": query, "papers": "\n\n".join(abstracts)}
-            )
-            academic_summary = str(getattr(msg, "content", msg)).strip()
-        except Exception as exc:
-            logger.warning("Academic Agent LLM synthesis failed (%s).", exc)
+    abstracts = [
+        f"[{p.source_id}] {p.title} ({p.published or p.year}) — "
+        f"Authors: {', '.join(p.authors[:4])}\nAbstract: {p.abstract[:900]}"
+        for p in papers
+    ]
+    academic_summary, event = invoke_agent_llm(
+        "academic",
+        "Research Query: {query}\n\nPapers:\n{papers}",
+        {"query": query, "papers": "\n\n".join(abstracts)},
+        tier="fast",
+        temperature=0.1,
+        fallback="Kept paper abstracts without synthesis.",
+        llm=llm,
+    )
+    if warnings:
+        event["status"] = "degraded"
+        event["reason"] = (event.get("reason", "") + " Academic search was incomplete.").strip()
 
     evidence_items: list[dict[str, Any]] = []
     sources: list[dict[str, Any]] = []
@@ -87,9 +76,7 @@ def run(
                 "url": paper.url,
                 "abstract": paper.abstract,
                 "summary": (
-                    academic_summary
-                    if (idx == 0 and academic_summary)
-                    else paper.abstract[:500]
+                    academic_summary if (idx == 0 and academic_summary) else paper.abstract[:500]
                 ),
             }
         )
@@ -111,8 +98,7 @@ def run(
         "sources": sources,
         "agent_execution_results": [
             {
-                "agent": "academic",
-                "status": "completed",
+                **event,
                 "papers_found": len(papers),
                 "warnings": warnings,
             }

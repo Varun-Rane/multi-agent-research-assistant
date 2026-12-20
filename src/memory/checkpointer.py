@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -42,7 +43,7 @@ def get_sqlite_checkpointer(db_path: str | Path | None = None) -> SqliteSaver:
     return saver
 
 
-def make_thread_config(thread_id: str) -> dict[str, dict[str, str]]:
+def make_thread_config(thread_id: str) -> RunnableConfig:
     """Build the LangGraph runnable config dictionary for a conversation thread."""
     cleaned = thread_id.strip()
     if not cleaned:

@@ -7,13 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from src.graph.state import ResearchState
-from src.llm.model import LLMProviderError, get_llm_with_fallback
-from src.llm.prompts import build_agent_prompt
+from src.llm.model import invoke_agent_llm
 from src.tools.document_tools import ALLOWED_DATA_EXTENSIONS
 from src.tools.python_executor import profile_tabular_dataset
-from src.utils.logging_config import get_logger
-
-logger = get_logger("agents.data_analysis_agent")
 
 
 def _extract_tabular_paths(uploaded_documents: list[dict[str, Any]]) -> list[Path]:
@@ -63,8 +59,7 @@ def run(state: ResearchState, *, llm: Any = None) -> dict[str, Any]:
                 }
             )
         except Exception as exc:
-            logger.warning("Failed profiling dataset %s: %s", path, exc)
-            failures.append({"file": path.name, "error": str(exc)})
+            failures.append({"file": path.name, "error": type(exc).__name__})
 
     if not profiles:
         return {
@@ -78,39 +73,31 @@ def run(state: ResearchState, *, llm: Any = None) -> dict[str, Any]:
             ],
         }
 
-    interpretation = ""
-    active_llm = llm
-    if active_llm is None:
-        try:
-            active_llm = get_llm_with_fallback(tier="fast", temperature=0.0)
-        except LLMProviderError:
-            active_llm = None
-
-    if active_llm is not None:
-        try:
-            compact_profiles = [
-                {
-                    "file_name": p["file_name"],
-                    "row_count": p["row_count"],
-                    "column_count": p["column_count"],
-                    "numeric_summary": p["numeric_summary"],
-                    "top_correlations": p["top_correlations"],
-                }
-                for p in profiles
-            ]
-            prompt = build_agent_prompt(
-                "data_analysis",
-                "User Query: {query}\n\nComputed Dataset Profiles:\n{profiles}",
+    compact_profiles = [
+        {
+            k: p[k]
+            for k in (
+                "file_name",
+                "row_count",
+                "column_count",
+                "numeric_summary",
+                "top_correlations",
             )
-            msg = (prompt | active_llm).invoke(
-                {
-                    "query": state.get("user_query", ""),
-                    "profiles": json.dumps(compact_profiles, indent=2),
-                }
-            )
-            interpretation = str(getattr(msg, "content", msg)).strip()
-        except Exception as exc:
-            logger.warning("Data Analysis LLM interpretation failed (%s).", exc)
+        }
+        for p in profiles
+    ]
+    interpretation, event = invoke_agent_llm(
+        "data_analysis",
+        "User Query: {query}\n\nComputed Dataset Profiles:\n{profiles}",
+        {"query": state.get("user_query", ""), "profiles": json.dumps(compact_profiles)},
+        tier="fast",
+        temperature=0.0,
+        fallback="Used computed dataset statistics without interpretation.",
+        llm=llm,
+    )
+    if failures:
+        event["status"] = "degraded"
+        event["reason"] = (event.get("reason", "") + " Some datasets could not be read.").strip()
 
     for idx, prof in enumerate(profiles):
         if idx == 0 and interpretation:
@@ -126,8 +113,7 @@ def run(state: ResearchState, *, llm: Any = None) -> dict[str, Any]:
         "sources": sources,
         "agent_execution_results": [
             {
-                "agent": "data_analysis",
-                "status": "completed",
+                **event,
                 "datasets_analyzed": len(profiles),
                 "failures": failures,
             }

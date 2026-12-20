@@ -101,6 +101,46 @@ def test_restricted_pandas_executor_and_profiler(tmp_path: Path) -> None:
         run_restricted_pandas_analysis(df, "result = df.__class__.__bases__")
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "result = df.to_csv('out.csv')",
+        "result = df['x'].to_pickle('out.pkl')",
+        "result = df.describe().to_json('out.json')",
+        "result = pd.read_csv('in.csv')",
+        "result = np.load('data.npy')",
+        "result = np.save('data.npy', df)",
+        "result = df.query('x > 1')",
+        "result = df.agg('to_csv')",
+        "result = df.apply(pd.read_csv)",
+        "result = df.to_csv",
+        "result = df._mgr",
+        "result = getattr(df, 'to_csv')('out.csv')",
+        "writer = df.to_csv\nresult = writer('out.csv')",
+        "result = df.describe().to_dict(into=pd.DataFrame)",
+        "result = df['x'] = 1",
+        "while True: break",
+        "result = df" + ".head()" * 50,
+    ],
+)
+def test_executor_rejects_unapproved_operations(code, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(RestrictedExecutionError):
+        run_restricted_pandas_analysis(pd.DataFrame({"x": [1, 2]}), code)
+    assert not list(tmp_path.iterdir())
+
+
+def test_executor_supports_read_only_analysis():
+    df = pd.DataFrame({"x": [1, 2, 3]})
+    for expression, expected in (
+        ("df.describe().to_dict()", df.describe().to_dict()),
+        ("np.mean(df['x'])", 2),
+        ("df[['x']].head(2).to_dict()", {"x": {0: 1, 1: 2}}),
+        ("len(df)", 3),
+    ):
+        assert run_restricted_pandas_analysis(df, f"result = {expression}") == expected
+
+
 def test_rag_pipeline_pdf_chunking_faiss_and_persistence(tmp_path: Path) -> None:
     pdf_path = _create_sample_pdf(
         tmp_path / "rag_notes.pdf",

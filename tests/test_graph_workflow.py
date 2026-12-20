@@ -23,6 +23,7 @@ def _stub_specialist(agent_key: str, bucket: str):
                 {
                     "source_id": sid,
                     "agent": agent_key,
+                    "content": f"Test passage about {state['user_query']}",
                     "summary": f"Mock {agent_key} finding for {state.get('user_query')}",
                 }
             ],
@@ -112,12 +113,12 @@ def test_workflow_end_to_end_parallel_dispatch_with_docs_and_tables() -> None:
     )
     final_state = app.invoke(initial)
 
-    assert final_state["completion_status"] == "completed"
+    assert final_state["completion_status"] == "degraded"
     assert len(final_state["rag_evidence"]) == 1
     assert len(final_state["web_evidence"]) == 1
     assert len(final_state["academic_evidence"]) == 1
     assert len(final_state["data_analysis_results"]) == 1
-    assert len(final_state["sources"]) == 4
+    assert len(final_state["sources"]) == len(final_state["verified_claims"]) == 4
     assert "# Research Report:" in final_state["final_answer"]
 
 
@@ -151,7 +152,7 @@ def test_workflow_bounded_critic_loop_terminates() -> None:
 
     assert critic_calls == 2
     assert final_state["research_iteration"] == 2
-    assert final_state["completion_status"] == "completed"
+    assert final_state["completion_status"] == "degraded"
 
 
 def test_workflow_isolates_specialist_failure() -> None:
@@ -161,8 +162,55 @@ def test_workflow_isolates_specialist_failure() -> None:
     app = build_workflow(handlers=_mock_handlers(web=failing_web))
     final_state = app.invoke(create_initial_state("Resilience test"))
 
-    assert final_state["completion_status"] == "completed"
+    assert final_state["completion_status"] == "degraded"
     assert len(final_state["errors"]) == 1
     assert final_state["errors"][0]["agent"] == "web"
-    assert "Simulated DuckDuckGo timeout" in final_state["errors"][0]["message"]
+    assert final_state["errors"][0]["error_type"] == "RuntimeError"
+    assert "Failed agents include web" in final_state["final_answer"]
+    assert "Simulated DuckDuckGo timeout" not in str(final_state)
     assert len(final_state["academic_evidence"]) == 1
+
+
+def test_critic_failure_still_consumes_iteration_budget():
+    def fail(_):
+        raise RuntimeError("internal")
+
+    app = build_workflow(
+        handlers=_mock_handlers(
+            verification=lambda _: {"current_route": "needs_more_research"},
+            critic=fail,
+        )
+    )
+    result = app.invoke(create_initial_state("Complex question", max_iterations=2))
+    assert result["research_iteration"] == 2
+    assert len(result["web_evidence"]) == 3
+    assert result["completion_status"] == "failed"
+    assert "critic" in result["final_answer"]
+
+
+def test_missing_specialist_never_invents_sources(monkeypatch):
+    from src.agents import web_research_agent
+
+    monkeypatch.delattr(web_research_agent, "run")
+    app = build_workflow(handlers=AgentHandlers(academic=lambda _: {}))
+    result = app.invoke(create_initial_state("Query about whales", max_iterations=1))
+    assert not result["sources"] and not result["web_evidence"]
+    assert not result["verified_claims"]
+    assert result["completion_status"] == "failed"
+    assert "web" in result["final_answer"]
+
+
+@pytest.mark.parametrize("agent", ["verification", "report"])
+def test_critical_agent_failure_is_visible_and_cannot_publish_findings(agent):
+    def fail(_state):
+        raise RuntimeError("private request details")
+
+    result = build_workflow(handlers=_mock_handlers(**{agent: fail})).invoke(
+        create_initial_state("Query about whales")
+    )
+    assert result["completion_status"] == "failed"
+    assert agent in result["final_answer"]
+    assert "private request details" not in str(result)
+    if agent == "verification":
+        assert result["verified_claims"] == []
+        assert "No verified findings" in result["final_answer"]

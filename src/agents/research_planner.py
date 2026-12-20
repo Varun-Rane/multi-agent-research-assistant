@@ -7,12 +7,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from src.graph.state import ResearchState
-from src.llm.model import LLMProviderError, get_llm_with_fallback
-from src.llm.prompts import build_agent_prompt
+from src.llm.model import invoke_agent_llm
 from src.tools.document_tools import ALLOWED_DATA_EXTENSIONS, ALLOWED_DOCUMENT_EXTENSIONS
-from src.utils.logging_config import get_logger
-
-logger = get_logger("agents.research_planner")
 
 AgentTarget = Literal["knowledge", "web", "academic", "data_analysis"]
 
@@ -45,9 +41,7 @@ def _classify_uploads(uploaded_docs: list[dict[str, Any]]) -> tuple[bool, bool]:
             name.endswith(e) for e in ALLOWED_DOCUMENT_EXTENSIONS
         ):
             has_docs = True
-        if ext in ALLOWED_DATA_EXTENSIONS or any(
-            name.endswith(e) for e in ALLOWED_DATA_EXTENSIONS
-        ):
+        if ext in ALLOWED_DATA_EXTENSIONS or any(name.endswith(e) for e in ALLOWED_DATA_EXTENSIONS):
             has_tables = True
     return has_docs, has_tables
 
@@ -73,8 +67,7 @@ def _deterministic_plan(state: ResearchState) -> list[dict[str, Any]]:
             PlannedSubtask(
                 task_id=f"knowledge_iter{iteration}",
                 description=(
-                    f"Retrieve grounded passages from uploaded documents for: "
-                    f"{query}{focus_suffix}"
+                    f"Retrieve grounded passages from uploaded documents for: {query}{focus_suffix}"
                 ),
                 agent="knowledge",
                 expected_output="Document excerpts with exact filenames and page numbers.",
@@ -115,54 +108,43 @@ def _deterministic_plan(state: ResearchState) -> list[dict[str, Any]]:
     return [t.model_dump() for t in subtasks]
 
 
-def run(state: ResearchState, *, llm: Any = None) -> dict[str, Any]:
+def run(state: ResearchState, *, llm: Any = None) -> ResearchState:
     """Generate or refine the structured multi-agent research plan."""
     uploaded_docs = state.get("uploaded_documents") or []
     has_docs, has_tables = _classify_uploads(uploaded_docs)
 
-    active_llm = llm
-    if active_llm is None:
-        try:
-            active_llm = get_llm_with_fallback(tier="fast", temperature=0.1)
-        except LLMProviderError as exc:
-            logger.info("LLM unavailable for Research Planner (%s); using deterministic plan.", exc)
-
-    tasks: list[dict[str, Any]] | None = None
-    if active_llm is not None:
-        try:
-            prompt = build_agent_prompt(
-                "research_planner",
-                "Structured Query: {structured_query}\n"
-                "Has Text/PDF Documents: {has_docs}\n"
-                "Has Tabular Datasets (CSV/Excel): {has_tables}\n"
-                "Prior Critic Feedback: {critic_feedback}\n"
-                "Unsupported Claims: {unsupported_claims}",
-            )
-            structured_runner = active_llm.with_structured_output(ResearchPlanSchema)
-            plan = (prompt | structured_runner).invoke(
-                {
-                    "structured_query": state.get("structured_query") or {},
-                    "has_docs": has_docs,
-                    "has_tables": has_tables,
-                    "critic_feedback": state.get("critic_feedback") or {},
-                    "unsupported_claims": state.get("unsupported_claims") or [],
-                }
-            )
-            filtered = [
-                t.model_dump()
-                for t in plan.subtasks
-                if (t.agent != "knowledge" or has_docs)
-                and (t.agent != "data_analysis" or has_tables)
-            ]
-            if filtered:
-                tasks = filtered
-        except Exception as exc:
-            logger.warning("LLM planning failed (%s); falling back to deterministic plan.", exc)
-
+    plan, event = invoke_agent_llm(
+        "research_planner",
+        "Structured Query: {structured_query}\n"
+        "Has Text/PDF Documents: {has_docs}\n"
+        "Has Tabular Datasets (CSV/Excel): {has_tables}\n"
+        "Prior Critic Feedback: {critic_feedback}\n"
+        "Unsupported Claims: {unsupported_claims}",
+        {
+            "structured_query": state.get("structured_query") or {},
+            "has_docs": has_docs,
+            "has_tables": has_tables,
+            "critic_feedback": state.get("critic_feedback") or {},
+            "unsupported_claims": state.get("unsupported_claims") or [],
+        },
+        tier="fast",
+        temperature=0.1,
+        schema=ResearchPlanSchema,
+        fallback="Used the rule-based research plan.",
+        llm=llm,
+    )
+    tasks = [
+        t.model_dump()
+        for t in (plan.subtasks if plan else [])
+        if (t.agent != "knowledge" or has_docs) and (t.agent != "data_analysis" or has_tables)
+    ]
     if not tasks:
+        if plan is not None:
+            event.update(status="degraded", reason="No usable tasks. Used the rule-based plan.")
         tasks = _deterministic_plan(state)
 
     return {
+        "agent_execution_results": [event],
         "research_plan": tasks,
         "selected_agents": list(dict.fromkeys(t["agent"] for t in tasks)),
         "completion_status": "planning",

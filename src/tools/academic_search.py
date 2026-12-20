@@ -34,8 +34,7 @@ class AcademicPaper(BaseModel):
 class AcademicSearchProvider(Protocol):
     """Protocol for academic literature search backends."""
 
-    def search(self, query: str, *, max_results: int = 5) -> list[AcademicPaper]:
-        ...
+    def search(self, query: str, *, max_results: int = 5) -> list[AcademicPaper]: ...
 
 
 class ArxivSearchProvider:
@@ -117,9 +116,7 @@ class SemanticScholarSearchProvider:
         for idx, item in enumerate(payload.get("data", []), start=1):
             paper_id = str(item.get("paperId") or idx)
             authors = [
-                str(a.get("name", "")).strip()
-                for a in (item.get("authors") or [])
-                if a.get("name")
+                str(a.get("name", "")).strip() for a in (item.get("authors") or []) if a.get("name")
             ]
             papers.append(
                 AcademicPaper(
@@ -156,7 +153,7 @@ class CombinedAcademicSearch:
             try:
                 batch = provider.search(query, max_results=max_results)
             except Exception as exc:
-                msg = f"{type(provider).__name__} failed: {exc}"
+                msg = f"{type(provider).__name__} failed ({type(exc).__name__})."
                 logger.warning(msg)
                 warnings.append(msg)
                 continue

@@ -19,22 +19,26 @@ from src.tools.document_tools import (
 
 RESEARCH_MODES: dict[str, dict[str, Any]] = {
     "Comprehensive (All Sources)": {
-        "description": "Uses uploaded documents, datasets, web search, and academic papers.",
+        "label": "All sources",
+        "description": "Uses your files, web search and academic papers.",
         "allowed_agents": {"knowledge", "web", "academic", "data_analysis"},
         "default_max_iterations": 3,
     },
     "Document & Data Focused": {
-        "description": "Restricts retrieval to uploaded PDF/TXT/MD documents and CSV/Excel data.",
+        "label": "Files only",
+        "description": "Searches only your attached documents and datasets.",
         "allowed_agents": {"knowledge", "data_analysis"},
         "default_max_iterations": 2,
     },
     "Web + Academic Only": {
-        "description": "Searches live web sources and arXiv/Semantic Scholar papers.",
+        "label": "Web & papers",
+        "description": "Searches the web, arXiv and Semantic Scholar.",
         "allowed_agents": {"web", "academic"},
         "default_max_iterations": 2,
     },
     "Fast Overview (1 Pass)": {
-        "description": "Runs web and academic collection with a single verification pass.",
+        "label": "Quick overview",
+        "description": "Uses all sources with one verification pass by default.",
         "allowed_agents": {"knowledge", "web", "academic", "data_analysis"},
         "default_max_iterations": 1,
     },

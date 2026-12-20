@@ -3,17 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from src.graph.state import ResearchState
-from src.llm.model import LLMProviderError, get_llm_with_fallback
-from src.llm.prompts import build_agent_prompt
-from src.utils.logging_config import get_logger
-
-logger = get_logger("agents.verification_agent")
+from src.llm.model import invoke_agent_llm
 
 ClaimStatus = Literal["verified", "partially_supported", "unsupported"]
 
@@ -54,169 +51,195 @@ def _gather_evidence_items(state: ResearchState) -> list[dict[str, Any]]:
     )
 
 
-def _deterministic_verify(
-    evidence_items: list[dict[str, Any]],
-    sources: list[dict[str, Any]],
-) -> VerificationSchema:
-    """Deterministic fallback verifying source linkage and flagging stale years."""
-    valid_source_ids = {
-        str(s.get("source_id")) for s in sources if s.get("source_id")
+_STOP_WORDS = set(
+    "a about across an analysis analyze and are as at be between by can compare data describe "
+    "do does evaluate explain for from give how in into is it me of on or please provide "
+    "research show summarize tell that the their this to using vs was what when where which "
+    "attached uploaded my much many file clarification "
+    "why with would".split()
+)
+
+
+def _terms(text: str) -> set[str]:
+    terms = set(re.findall(r"[^\W_]+", text.casefold())) - _STOP_WORDS
+    if "average" in terms:
+        terms.remove("average")
+        terms.add("mean")
+    return terms
+
+
+def _normalize(text: str) -> str:
+    # Case matters for units such as MW and mW.
+    return " ".join(text.split()).removesuffix(".")
+
+
+def _passages(item: dict[str, Any]) -> list[str]:
+    """Use original text or computed values. Agent summaries may span several sources."""
+    if item.get("agent") == "data_analysis" and {"row_count", "column_count"} <= item.keys():
+        name = item.get("file_name", "Dataset")
+        columns = ", ".join(str(c) for c in (item.get("columns") or [])[:20])
+        dimensions = (
+            f"Dataset {name} has {item['row_count']} rows and {item['column_count']} columns."
+        )
+        facts = [f"{dimensions} Columns include {columns}." if columns else dimensions]
+        for column, stats in (item.get("numeric_summary") or {}).items():
+            for metric in ("mean", "min", "max", "median", "std", "count"):
+                if metric in stats:
+                    facts.append(f"The {metric} of {column} in {name} is {stats[metric]}.")
+        return facts
+
+    text = next(
+        (
+            item[key]
+            for key in ("excerpt", "abstract", "content", "text", "snippet")
+            if isinstance(item.get(key), str) and item[key].strip()
+        ),
+        "",
+    )
+    return [
+        line.strip()
+        for line in re.split(r"(?<=[.!?])\s+|\n+", text)
+        if line.strip() and not line.strip().endswith("?")
+    ]
+
+
+def _collect_passages(
+    state: ResearchState, items: list[dict[str, Any]]
+) -> tuple[dict[str, dict[str, bool]], list[ClaimAssessment]]:
+    """Index relevant passages per registered source. Values flag outdated passages."""
+    sources = {
+        str(src["source_id"]): src
+        for src in state.get("sources", [])
+        if src.get("source_id") and not src.get("is_stub")
     }
+    terms = _terms(state.get("user_query", ""))
+    required = 2 if len(terms) >= 2 else 1
     current_year = datetime.now(UTC).year
-    claims: list[ClaimAssessment] = []
-
-    for item in evidence_items:
-        sid = str(item.get("source_id") or "")
-        summary = str(item.get("summary") or item.get("excerpt") or "").strip()
-        if not summary:
+    passages: dict[str, dict[str, bool]] = {}
+    candidates = []
+    for item in items:
+        sid = str(item.get("source_id") or "").strip()
+        source = sources.get(sid)
+        if item.get("is_stub"):
             continue
-
-        year = item.get("year")
-        is_stale = isinstance(year, int) and (current_year - year) > 5
-
-        if sid and sid in valid_source_ids:
-            status: ClaimStatus = "partially_supported" if is_stale else "verified"
-            rationale = (
-                f"Linked to source '{sid}', though publication year {year} may be dated."
-                if is_stale
-                else f"Directly linked to collected source '{sid}'."
-            )
-            source_ids = [sid]
+        raw = _passages(item)
+        matches = [p for p in raw if len(_terms(p) & terms) >= required]
+        if not source or any(
+            source.get(k) and item.get(k) and source[k] != item[k] for k in ("url", "page")
+        ):
+            reason = "Missing or inconsistent registered source."
+        elif not raw:
+            reason = "No original passage or computed profile was available."
+        elif not matches:
+            reason = "The cited material lacks relevant query terms."
         else:
-            status = "unsupported"
-            rationale = "Evidence item lacked a matching registered source_id."
-            source_ids = []
-
-        claims.append(
+            stale = any(
+                isinstance(year, int) and current_year - year > 5
+                for year in (item.get("year"), source.get("year"))
+            )
+            matches.sort(key=lambda p: len(_terms(p) & terms), reverse=True)
+            passages.setdefault(sid, {}).update(dict.fromkeys(matches, stale))
+            candidates.append(
+                ClaimAssessment(
+                    claim=matches[0],
+                    status="verified",
+                    source_ids=[sid],
+                    rationale="Relevant passage from a registered source.",
+                )
+            )
+            continue
+        candidates.append(
             ClaimAssessment(
-                claim=summary[:400],
-                status=status,
-                source_ids=source_ids,
-                rationale=rationale,
-                is_potentially_outdated=is_stale,
+                claim=str(raw[0] if raw else item.get("summary") or "Missing evidence")[:400],
+                status="unsupported",
+                rationale=reason,
+            )
+        )
+    return passages, candidates
+
+
+def run(state: ResearchState, *, llm: Any = None) -> ResearchState:
+    """Check extractive claims against the same evidence on both verification paths."""
+    items = _gather_evidence_items(state)
+    passages, candidates = _collect_passages(state, items)
+    assessment = None
+    event = {"agent": "verification", "status": "completed"}
+    if passages:
+        evidence = [
+            {"source_id": sid, "passage": text, "potentially_outdated": stale}
+            for sid, texts in passages.items()
+            for text, stale in list(texts.items())[:3]
+            if len(text) <= 1200
+        ][:40]
+        if evidence:
+            assessment, event = invoke_agent_llm(
+                "verification",
+                "User Query: {query}\nCollected Evidence:\n{evidence}",
+                {"query": state.get("user_query", ""), "evidence": json.dumps(evidence)},
+                tier="primary",
+                temperature=0.0,
+                schema=VerificationSchema,
+                fallback="Used extractive evidence checks.",
+                llm=llm,
+            )
+    if assessment is None:
+        assessment = VerificationSchema(claims=candidates)
+    if not assessment.claims:
+        assessment.claims.append(
+            ClaimAssessment(
+                claim="No verifiable claims were found for this query.",
+                status="unsupported",
+                rationale="No eligible evidence or verification result.",
             )
         )
 
-    verified_count = sum(1 for c in claims if c.status == "verified")
-    sufficient = verified_count > 0 and all(c.status != "unsupported" for c in claims)
-    return VerificationSchema(
-        claims=claims,
-        contradictions=[],
-        evidence_sufficient=sufficient,
-        sufficiency_reason=(
-            "Collected evidence items map to registered sources."
-            if sufficient
-            else "Insufficient verified claims or missing source references."
-        ),
-    )
-
-
-def run(state: ResearchState, *, llm: Any = None) -> dict[str, Any]:
-    """Audit collected evidence for claim grounding, contradictions, and staleness."""
-    evidence_items = _gather_evidence_items(state)
-    sources = list(state.get("sources") or [])
-    valid_source_ids = {str(s.get("source_id")) for s in sources if s.get("source_id")}
-
-    if not evidence_items:
-        return {
-            "verified_claims": [],
-            "unsupported_claims": [
-                {
-                    "claim": "No evidence items were collected for the query.",
-                    "status": "unsupported",
-                    "source_ids": [],
-                    "rationale": "All evidence buckets are empty.",
-                }
-            ],
-            "contradictions": [],
-            "current_route": "needs_more_research",
-            "completion_status": "verifying",
-        }
-
-    assessment: VerificationSchema | None = None
-    active_llm = llm
-    if active_llm is None:
-        try:
-            active_llm = get_llm_with_fallback(tier="primary", temperature=0.0)
-        except LLMProviderError:
-            active_llm = None
-
-    if active_llm is not None:
-        try:
-            compact_evidence = [
-                {
-                    "source_id": item.get("source_id"),
-                    "agent": item.get("agent"),
-                    "year": item.get("year"),
-                    "summary": str(
-                        item.get("summary") or item.get("excerpt") or ""
-                    )[:600],
-                }
-                for item in evidence_items[:20]
-            ]
-            prompt = build_agent_prompt(
-                "verification",
-                "User Query: {query}\n"
-                "Available Source IDs: {source_ids}\n"
-                "Collected Evidence:\n{evidence}",
-            )
-            structured = active_llm.with_structured_output(VerificationSchema)
-            assessment = (prompt | structured).invoke(
-                {
-                    "query": state.get("user_query", ""),
-                    "source_ids": sorted(valid_source_ids),
-                    "evidence": json.dumps(compact_evidence, indent=2),
-                }
-            )
-        except Exception as exc:
-            logger.warning("LLM verification failed (%s); using deterministic check.", exc)
-
-    if assessment is None:
-        assessment = _deterministic_verify(evidence_items, sources)
-
-    verified_claims: list[dict[str, Any]] = []
-    unsupported_claims: list[dict[str, Any]] = []
+    # A valid ID never authorizes a claim from a different passage. Recheck even
+    # model-proposed claims against the original, including numeric values.
+    index = {
+        (sid, _normalize(text)): stale
+        for sid, texts in passages.items()
+        for text, stale in texts.items()
+    }
+    verified, unsupported = [], []
     for claim in assessment.claims:
-        # Enforce ground-truth source_id validation even on LLM output
-        checked_ids = [sid for sid in claim.source_ids if sid in valid_source_ids]
+        key = _normalize(claim.claim)
+        ids = [sid for sid in dict.fromkeys(claim.source_ids) if (sid, key) in index]
         entry = claim.model_dump()
-        entry["source_ids"] = checked_ids
-        if not checked_ids and entry["status"] == "verified":
-            entry["status"] = "unsupported"
-            entry["rationale"] = (
-                f"{entry['rationale']} (Downgraded: cited source_ids not found in sources.)"
-            ).strip()
+        entry["source_ids"] = ids
+        if claim.status != "unsupported" and not ids:
+            entry.update(status="unsupported", rationale="No matching relevant cited passage.")
+        elif ids and (claim.is_potentially_outdated or all(index[sid, key] for sid in ids)):
+            entry["is_potentially_outdated"] = True
+            if claim.status == "verified":
+                entry.update(status="partially_supported", rationale="Potentially dated evidence.")
+        bucket = verified if entry["status"] == "verified" else unsupported
+        if entry not in bucket:
+            bucket.append(entry)
 
-        if entry["status"] == "unsupported":
-            unsupported_claims.append(entry)
-        else:
-            verified_claims.append(entry)
-
-    contradictions = [c.model_dump() for c in assessment.contradictions]
-    is_sufficient = (
-        assessment.evidence_sufficient
-        and len(verified_claims) > 0
-        and len(unsupported_claims) == 0
-        and len(contradictions) == 0
+    contradictions = []
+    for conflict in assessment.contradictions:
+        ids = [sid for sid in dict.fromkeys(conflict.conflicting_source_ids) if sid in passages]
+        if len(ids) < 2:
+            event.update(status="degraded", reason="Could not trace a reported contradiction.")
+            assessment.evidence_sufficient = False
+            continue
+        contradictions.append({**conflict.model_dump(), "conflicting_source_ids": ids})
+    sufficient = (
+        assessment.evidence_sufficient and bool(verified) and not unsupported and not contradictions
     )
-
     return {
-        "verified_claims": verified_claims,
-        "unsupported_claims": unsupported_claims,
+        "verified_claims": verified,
+        "unsupported_claims": unsupported,
         "contradictions": contradictions,
-        "current_route": "sufficient" if is_sufficient else "needs_more_research",
+        "current_route": "sufficient" if sufficient else "needs_more_research",
         "completion_status": "verifying",
         "agent_execution_results": [
             {
-                "agent": "verification",
-                "status": "completed",
-                "verified_count": len(verified_claims),
-                "unsupported_count": len(unsupported_claims),
+                **event,
+                "verified_count": len(verified),
+                "unsupported_count": len(unsupported),
                 "contradiction_count": len(contradictions),
-                "disclaimer": (
-                    "Verification is a heuristic source-matching assessment "
-                    "and not a mathematical proof of correctness."
-                ),
+                "disclaimer": "Extractive matching checks source support and query relevance only.",
             }
         ],
     }

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -79,11 +79,15 @@ class CostTracker:
         model: str | None = None,
     ) -> UsageRecord:
         """Record an agent or LLM invocation."""
-        tokens = extract_token_usage(response) if response is not None else {
-            "prompt_tokens": None,
-            "completion_tokens": None,
-            "total_tokens": None,
-        }
+        tokens = (
+            extract_token_usage(response)
+            if response is not None
+            else {
+                "prompt_tokens": None,
+                "completion_tokens": None,
+                "total_tokens": None,
+            }
+        )
         entry = UsageRecord(
             agent=agent,
             latency_ms=round(latency_ms, 2),
@@ -103,7 +107,7 @@ class CostTracker:
         *,
         provider: str | None = None,
         model: str | None = None,
-    ) -> Iterator[dict[str, Any]]:
+    ) -> Generator[dict[str, Any], None, None]:
         """Context manager measuring wall-clock execution latency in milliseconds."""
         holder: dict[str, Any] = {"response": None}
         start = time.perf_counter()

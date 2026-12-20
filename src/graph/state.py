@@ -5,6 +5,8 @@ from __future__ import annotations
 import operator
 from typing import Annotated, Any, Literal, TypedDict
 
+from langgraph.types import Overwrite
+
 SpecialistAgent = Literal["knowledge", "web", "academic", "data_analysis"]
 CompletionStatus = Literal[
     "pending",
@@ -15,6 +17,7 @@ CompletionStatus = Literal[
     "reviewing",
     "synthesizing",
     "completed",
+    "degraded",
     "failed",
 ]
 
@@ -64,7 +67,7 @@ class ResearchState(TypedDict, total=False):
     # Input & Query Analysis
     user_query: str
     structured_query: dict[str, Any]
-    conversation_history: Annotated[list[dict[str, str]], operator.add]
+    conversation_history: list[dict[str, str]]
     uploaded_documents: list[dict[str, Any]]
 
     # Clarification / HITL
@@ -155,3 +158,25 @@ def create_initial_state(
         errors=[],
         completion_status="pending",
     )
+
+
+def start_research(state: ResearchState) -> dict[str, Any]:
+    """Clear run-local channels once per new input, never on resume or refinement."""
+    fresh = create_initial_state(
+        state["user_query"],
+        uploaded_documents=state.get("uploaded_documents"),
+        conversation_history=state.get("conversation_history"),
+        max_iterations=state.get("max_iterations", 3),
+        requires_human_approval=state.get("requires_human_approval", False),
+    )
+    # Empty lists alone would append nothing to the previous checkpoint.
+    return {
+        **fresh,
+        "rag_evidence": Overwrite([]),
+        "web_evidence": Overwrite([]),
+        "academic_evidence": Overwrite([]),
+        "data_analysis_results": Overwrite([]),
+        "agent_execution_results": Overwrite([]),
+        "sources": Overwrite([]),
+        "errors": Overwrite([]),
+    }

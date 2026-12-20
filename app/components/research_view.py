@@ -2,24 +2,26 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 import streamlit as st
 from langgraph.types import Command
 
+from app.components.results import _render_results_inspector
 from app.components.state_helpers import (
+    RESEARCH_MODES,
     build_mode_handlers,
-    export_report_files,
-    format_agent_status_rows,
     prepare_research_state,
     save_uploaded_bytes,
 )
-from src.evaluation.answer_evaluation import evaluate_research_run
 from src.graph.workflow import build_workflow
 from src.memory.checkpointer import get_sqlite_checkpointer, make_thread_config
 from src.tools.document_tools import ALLOWED_UPLOAD_EXTENSIONS
 
 _NODE_LABELS: dict[str, str] = {
+    "start_research": "Starting a new evidence collection",
     "query_understanding": "Analyzing query intent and scope",
     "clarification_gate": "Checking clarification status",
     "research_planner": "Creating structured research plan",
@@ -42,19 +44,17 @@ def _execute_research_run(
     cfg: dict[str, Any],
 ) -> dict[str, Any] | None:
     """Stream a LangGraph workflow execution with live Streamlit progress feedback."""
-    saver = get_sqlite_checkpointer()
     handlers = build_mode_handlers(cfg["mode"])
-    app = build_workflow(handlers=handlers, checkpointer=saver)
     thread_cfg = make_thread_config(cfg["thread_id"])
 
     if resume_value is not None:
         graph_input: Any = Command(resume=resume_value)
     else:
         uploaded = st.session_state.get("uploaded_docs_meta") or []
-        history = [
-            {"role": m["role"], "content": m["content"]}
-            for m in (st.session_state.get("chat_messages") or [])[-6:]
-        ]
+        messages = st.session_state.get("chat_messages") or []
+        if messages and messages[-1] == {"role": "user", "content": query}:
+            messages = messages[:-1]
+        history = [{"role": m["role"], "content": m["content"]} for m in messages[-6:]]
         graph_input = prepare_research_state(
             query or "",
             uploaded_documents=uploaded,
@@ -64,238 +64,266 @@ def _execute_research_run(
             requires_human_approval=bool(cfg["enable_hitl"]),
         )
 
-    progress = st.progress(0.0, text="Starting multi-agent workflow...")
-    completed_steps = 0
-    total_estimate = 8
-
-    with st.status("Running Autonomous Research Workflow...", expanded=True) as status_box:
+    saver = get_sqlite_checkpointer()
+    with closing(saver.conn), st.status("Starting research…", type="compact") as status_box:
+        app = build_workflow(handlers=handlers, checkpointer=saver)
         for update in app.stream(graph_input, config=thread_cfg, stream_mode="updates"):
             for node_name in update:
-                completed_steps += 1
+                if node_name == "__interrupt__":
+                    continue
                 label = _NODE_LABELS.get(node_name, node_name)
-                st.write(f"- Completed: **{label}**")
-                progress.progress(
-                    min(0.95, completed_steps / total_estimate),
-                    text=label,
-                )
+                status_box.update(label=label)
+                st.caption(label)
 
         snapshot = app.get_state(thread_cfg)
-        if snapshot.tasks and any(t.interrupts for t in snapshot.tasks):
-            interrupt_payload = snapshot.tasks[0].interrupts[0].value
-            st.session_state["pending_interrupt"] = interrupt_payload
+        pause = next((i for task in snapshot.tasks for i in task.interrupts), None)
+        if pause:
+            st.session_state["pending_interrupt"] = pause.value
             status_box.update(label="Clarification required to continue", state="running")
-            progress.empty()
             return None
 
-        status_box.update(label="Research workflow completed", state="complete")
+        outcome = snapshot.values.get("completion_status")
+        if outcome == "failed":
+            status_box.update(label="Research failed", state="error")
+        elif outcome == "degraded":
+            status_box.update(label="Research finished with limitations", state="complete")
+        else:
+            status_box.update(label="Research workflow completed", state="complete")
 
-    progress.progress(1.0, text="Complete")
     st.session_state["pending_interrupt"] = None
     final_state = dict(snapshot.values)
     st.session_state["last_research_state"] = final_state
     return final_state
 
 
-def _render_results_inspector(final_state: dict[str, Any]) -> None:
-    """Render report viewer, exports, agent status, verification scorecard, and sources."""
-    tab_report, tab_plan, tab_verify, tab_sources, tab_errors = st.tabs(
-        [
-            "Final Report & Export",
-            "Research Plan & Agents",
-            "Evidence Verification",
-            "Sources & Citations",
-            "Errors & Diagnostics",
-        ]
+def _set_question(question: str) -> None:
+    st.session_state["research_question"] = question
+
+
+def _welcome() -> None:
+    st.space("large")
+    with st.container(horizontal_alignment="center", gap="xxsmall"):
+        st.image(str(Path(__file__).parent.parent / "assets" / "desk.svg"), width=194, alt="")
+        st.title("What would you like to research?", anchor=False, text_alignment="center")
+        st.markdown(
+            "Ask a question about your files, the web or academic papers.",
+            text_alignment="center",
+        )
+    st.space("xsmall")
+
+
+def _examples(mode: str) -> None:
+    prompts = (
+        (
+            "Compare methods",
+            "compare_arrows",
+            "How do keyword and vector search compare for document retrieval?",
+        ),
+        (
+            "Find papers",
+            "school",
+            "Which recent papers evaluate factual accuracy in AI research assistants?",
+        ),
+        ("Analyze a dataset", "bar_chart", "How many rows and columns are in my uploaded dataset?"),
     )
+    if mode == "Document & Data Focused":
+        prompts = (
+            (
+                "Summarize a file",
+                "description",
+                "What are the main findings in my uploaded document?",
+            ),
+            ("Compare files", "difference", "Where do the uploaded documents agree or disagree?"),
+            prompts[2],
+        )
+    elif mode == "Web + Academic Only":
+        prompts = prompts[:2]
+    with st.container(horizontal=True, horizontal_alignment="center", gap="small"):
+        for label, icon, prompt in prompts:
+            st.button(
+                label,
+                icon=f":material/{icon}:",
+                key=f"example_{icon}",
+                on_click=_set_question,
+                args=(prompt,),
+            )
 
-    with tab_report:
-        report_md = str(final_state.get("final_answer") or "")
-        st.markdown(report_md or "_No report generated._")
 
-        if report_md:
-            st.divider()
-            st.subheader("Export Report")
-            if st.button("Prepare Markdown, PDF & DOCX Downloads", key="prep_exports"):
-                files = export_report_files(
-                    report_md,
-                    base_name=str(final_state.get("user_query") or "research_report"),
+def _change_mode() -> None:
+    mode = st.session_state["research_mode"]
+    st.session_state["max_iterations"] = RESEARCH_MODES[mode]["default_max_iterations"]
+
+
+def _update_uploads(key: str) -> None:
+    """Save each file on upload instead of rewriting it when a result tab opens."""
+    saved = []
+    rejected = []
+    for file in st.session_state.get(key) or []:
+        try:
+            saved.append(save_uploaded_bytes(file.name, file.getvalue()))
+        except (ValueError, OSError) as exc:
+            rejected.append(f"{file.name} · {exc}")
+    st.session_state["uploaded_docs_meta"] = saved
+    st.session_state["upload_errors"] = rejected
+
+
+def _composer(*, follow_up: bool, paused: bool) -> tuple[str | None, dict[str, Any]]:
+    thread_id = st.session_state["thread_id"]
+    with st.container(border=True, gap="xsmall"):
+        prompt = st.chat_input(
+            "Ask a follow-up question" if follow_up else "Ask a research question",
+            key="research_question",
+            height=48 if follow_up else 72,
+            submit_mode="disable",
+            disabled=paused,
+        )
+        with st.container(horizontal=True, vertical_alignment="center", gap="xsmall"):
+            key = f"assistant_uploader_{thread_id}"
+            with st.popover("Attach", icon=":material/attach_file:", disabled=paused):
+                files = st.file_uploader(
+                    "Documents and datasets",
+                    type=[e.lstrip(".") for e in sorted(ALLOWED_UPLOAD_EXTENSIONS)],
+                    accept_multiple_files=True,
+                    key=key,
+                    on_change=_update_uploads,
+                    args=(key,),
                 )
-                st.session_state["prepared_exports"] = {
-                    k: str(v) for k, v in files.items()
-                }
+            if not files:
+                st.session_state["uploaded_docs_meta"] = []
+                st.session_state["upload_errors"] = []
+            mode = st.selectbox(
+                "Research sources",
+                list(RESEARCH_MODES),
+                format_func=lambda value: RESEARCH_MODES[value]["label"],
+                icon=":material/travel_explore:",
+                key="research_mode",
+                width=179,
+                persist_state="session",
+                label_visibility="collapsed",
+                on_change=_change_mode,
+                disabled=paused,
+            )
+            assert mode is not None
+            with st.popover("Options", icon=":material/tune:", type="tertiary", disabled=paused):
+                st.caption(RESEARCH_MODES[mode]["description"])
+                passes = st.slider(
+                    "Maximum verification passes",
+                    1,
+                    5,
+                    value=int(RESEARCH_MODES[mode]["default_max_iterations"]),
+                    key="max_iterations",
+                    persist_state="session",
+                )
+                clarify = st.checkbox(
+                    "Ask for clarification when needed",
+                    key="enable_hitl",
+                    persist_state="session",
+                )
 
-            prepared = st.session_state.get("prepared_exports") or {}
-            if prepared:
-                c1, c2, c3 = st.columns(3)
-                for col, fmt, mime in (
-                    (c1, "md", "text/markdown"),
-                    (c2, "pdf", "application/pdf"),
-                    (
-                        c3,
-                        "docx",
-                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    ),
+        for error in st.session_state.get("upload_errors", []):
+            st.error(error)
+        uploads = st.session_state.get("uploaded_docs_meta") or []
+        if uploads:
+            names = ", ".join(item["file_name"] for item in uploads)
+            if mode == "Web + Academic Only":
+                st.warning(f"Web & papers excludes your files. Change sources to use {names}.")
+            else:
+                st.caption(f":material/draft: {names}")
+        elif mode == "Document & Data Focused":
+            st.caption("Attach a file to search your own documents or data.")
+
+    return prompt, {
+        "mode": mode,
+        "thread_id": thread_id,
+        "max_iterations": passes,
+        "enable_hitl": clarify,
+    }
+
+
+def _earlier_questions(messages: list[dict[str, str]]) -> None:
+    if not messages:
+        return
+    with st.expander("Earlier questions", icon=":material/history:", on_change="rerun") as history:
+        if history.open:
+            for index, message in enumerate(messages):
+                if message["role"] == "user":
+                    st.markdown(f"**{message['content']}**")
+                else:
+                    with st.expander(
+                        "View previous report", key=f"earlier_{index}", on_change="rerun"
+                    ) as previous:
+                        if previous.open:
+                            st.markdown(message["content"])
+
+
+def render_research_assistant() -> None:
+    """Show only the latest answer and keep earlier reports accessible on demand."""
+    messages = st.session_state["chat_messages"]
+    last = st.session_state.get("last_research_state")
+    pending = st.session_state.get("pending_interrupt")
+    retry = st.session_state.pop("retry_query", None)
+    error = st.session_state.get("run_error")
+    clarification = None
+    if st.session_state.pop("show_answer", False):
+        st.session_state["result_view"] = "Answer"
+    view = st.empty()
+    prompt, cfg = _composer(follow_up=bool(last), paused=bool(pending))
+    query = (retry or prompt or "").strip() or None
+    with view.container():
+        if not any((last, pending, error)) and not query:
+            _welcome()
+        elif pending:
+            st.header("One more detail", anchor=False)
+            for question in pending.get("questions") or []:
+                st.write(question)
+            with st.form("clarify"):
+                reply = st.text_input("Your clarification", key="hitl_clarification_input")
+                if st.form_submit_button(
+                    "Continue research", icon=":material/play_arrow:", key="resume_research"
                 ):
-                    path_str = prepared.get(fmt)
-                    if path_str:
-                        with open(path_str, "rb") as fh:
-                            col.download_button(
-                                label=f"Download .{fmt.upper()}",
-                                data=fh.read(),
-                                file_name=f"research_report.{fmt}",
-                                mime=mime,
-                                use_container_width=True,
-                            )
-
-    with tab_plan:
-        st.subheader("Structured Research Plan")
-        plan = final_state.get("research_plan") or []
-        if plan:
-            st.dataframe(plan, use_container_width=True)
-        else:
-            st.info("No structured tasks recorded.")
-
-        st.subheader("Agent Execution Status")
-        status_rows = format_agent_status_rows(final_state)
-        if status_rows:
-            st.dataframe(status_rows, use_container_width=True)
-        else:
-            st.info("No execution events recorded.")
-
-    with tab_verify:
-        st.caption(
-            "Note: Automated evidence verification is a heuristic source-matching "
-            "assessment and not a mathematical proof of truth."
-        )
-        scorecard = evaluate_research_run(final_state)  # type: ignore[arg-type]
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Grounding Score", f"{scorecard['grounding_score']:.0%}")
-        m2.metric("Citation Precision", f"{scorecard['citation_precision']:.0%}")
-        m3.metric("Verified Claims", scorecard["verified_claims_count"])
-        m4.metric("Contradictions", scorecard["contradictions_count"])
-
-        verified = final_state.get("verified_claims") or []
-        unsupported = final_state.get("unsupported_claims") or []
-        contradictions = final_state.get("contradictions") or []
-
-        if verified:
-            st.success(f"Verified / Partially Supported Claims ({len(verified)})")
-            for claim in verified:
-                st.markdown(
-                    f"- **{claim.get('status', 'verified')}**: {claim.get('claim', '')} "
-                    f"`{claim.get('source_ids', [])}`"
+                    if reply.strip():
+                        clarification = reply.strip()
+                    else:
+                        st.warning("Add a detail to continue.")
+        elif error and not query:
+            st.error(error)
+            if messages:
+                st.button(
+                    "Try again",
+                    icon=":material/refresh:",
+                    on_click=_set_question,
+                    args=(messages[-1]["content"],),
                 )
-        if unsupported:
-            st.warning(f"Unsupported Claims ({len(unsupported)})")
-            for claim in unsupported:
-                st.markdown(f"- {claim.get('claim', '')} — _{claim.get('rationale', '')}_")
-        if contradictions:
-            st.error(f"Detected Contradictions ({len(contradictions)})")
-            for item in contradictions:
-                st.markdown(f"- **{item.get('topic', 'Conflict')}**: {item.get('description', '')}")
+        elif last and not query:
+            _render_results_inspector(last)
 
-    with tab_sources:
-        sources = final_state.get("sources") or []
-        if not sources:
-            st.info("No sources collected.")
-        else:
-            for src in sources:
-                sid = src.get("source_id", "unknown")
-                title = src.get("title", "Untitled")
-                stype = src.get("type", "source")
-                with st.expander(f"[{sid}] ({stype}) {title}"):
-                    st.json(src)
+    if not query and clarification is None:
+        if not messages and not last:
+            _examples(cfg["mode"])
+        _earlier_questions(messages[:-2] if last else messages[:-1])
+        return
 
-    with tab_errors:
-        errors = final_state.get("errors") or []
-        if errors:
-            for err in errors:
-                st.error(
-                    f"Agent `{err.get('agent', 'unknown')}` "
-                    f"({err.get('error_type', 'Error')}): {err.get('message', '')}"
-                )
-            if st.button("Retry Last Research Query", key="retry_failed_run"):
-                last_q = str(final_state.get("user_query") or "")
-                if last_q:
-                    st.session_state["retry_query"] = last_q
-                    st.rerun()
-        else:
-            st.success("Zero runtime errors captured during this run.")
-
-
-def render_research_assistant(cfg: dict[str, Any]) -> None:
-    """Render the primary Research Assistant chat and orchestration workspace."""
-    st.header("Autonomous Research Assistant")
-    st.caption(
-        "Submit a research question, optionally attach PDF/TXT/CSV/Excel files, "
-        "and inspect verified evidence with citations."
-    )
-
-    with st.expander("Attach Documents or Datasets (Optional)", expanded=False):
-        exts = [e.lstrip(".") for e in sorted(ALLOWED_UPLOAD_EXTENSIONS)]
-        files = st.file_uploader(
-            "Upload PDF, TXT, MD, CSV, or Excel files",
-            type=exts,
-            accept_multiple_files=True,
-            key="assistant_uploader",
-        )
-        if files:
-            saved_meta: list[dict[str, Any]] = []
-            for f in files:
-                try:
-                    meta = save_uploaded_bytes(f.name, f.getvalue())
-                    saved_meta.append(meta)
-                except Exception as exc:
-                    st.error(f"Rejected '{f.name}': {exc}")
-            st.session_state["uploaded_docs_meta"] = saved_meta
-            if saved_meta:
-                st.success(f"Ready: {', '.join(m['file_name'] for m in saved_meta)}")
-
-    if "chat_messages" not in st.session_state:
-        st.session_state["chat_messages"] = []
-
-    for msg in st.session_state["chat_messages"]:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
-
-    pending_interrupt = st.session_state.get("pending_interrupt")
-    if pending_interrupt:
-        st.warning("Clarification requested before planning:")
-        for q in pending_interrupt.get("questions") or []:
-            st.markdown(f"- {q}")
-        clarification = st.text_input("Provide clarification", key="hitl_clarification_input")
-        if st.button("Resume Research", type="primary"):
-            result = _execute_research_run(resume_value=clarification, cfg=cfg)
-            if result:
-                st.session_state["chat_messages"].append(
-                    {"role": "assistant", "content": result.get("final_answer", "")}
-                )
-                st.rerun()
-
-    retry_query = st.session_state.pop("retry_query", None)
-    prompt = st.chat_input("Ask a complex research question...")
-    active_query = retry_query or prompt
-
-    if active_query:
+    if query:
         st.session_state["prepared_exports"] = None
-        if not retry_query:
-            st.session_state["chat_messages"].append({"role": "user", "content": active_query})
-            with st.chat_message("user"):
-                st.markdown(active_query)
-
-        with st.chat_message("assistant"):
-            try:
-                final_state = _execute_research_run(query=active_query, cfg=cfg)
-                if final_state:
-                    answer = str(final_state.get("final_answer") or "")
-                    st.markdown(answer)
-                    st.session_state["chat_messages"].append(
-                        {"role": "assistant", "content": answer}
-                    )
-            except Exception as exc:
-                st.error(f"Workflow execution failed: {exc}")
-
-    last_state = st.session_state.get("last_research_state")
-    if last_state:
-        st.divider()
-        _render_results_inspector(last_state)
+        st.session_state["last_research_state"] = None
+        st.session_state.pop("run_error", None)
+        if retry and messages and messages[-1]["role"] == "assistant":
+            messages.pop()
+        else:
+            messages.append({"role": "user", "content": query})
+    try:
+        with view.container():
+            st.header(query or messages[-1]["content"], anchor=False)
+            result = _execute_research_run(query=query, resume_value=clarification, cfg=cfg)
+    except Exception as exc:
+        if pending:
+            st.error(f"Research could not resume ({type(exc).__name__}).")
+            return
+        st.session_state["run_error"] = (
+            f"Research failed ({type(exc).__name__}). Check your sources and try again."
+        )
+    else:
+        if result:
+            st.session_state["show_answer"] = True
+            messages.append({"role": "assistant", "content": result.get("final_answer", "")})
+    st.rerun()

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import pytest
-from langchain_core.runnables import RunnableWithFallbacks
+from langchain_core.runnables import RunnableLambda, RunnableWithFallbacks
 from pydantic import SecretStr
 
+from src.agents.query_understanding import StructuredQuerySchema, run
+from src.graph.state import create_initial_state
+from src.llm import model
 from src.llm.model import (
     LLMProviderError,
     LLMSettings,
@@ -72,3 +75,68 @@ def test_build_agent_prompt_valid_and_invalid_keys() -> None:
 
     with pytest.raises(KeyError):
         build_agent_prompt("nonexistent_agent", "{input}")
+
+
+def test_huggingface_structured_runner_can_be_built_offline(monkeypatch):
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    settings = LLMSettings(
+        _env_file=None, LLM_PROVIDER="huggingface", HUGGINGFACEHUB_API_TOKEN="offline-test"
+    )
+    runner = get_llm_with_fallback(settings=settings, schema=StructuredQuerySchema)
+    assert runner is not None
+
+
+@pytest.mark.parametrize("failure", ["init", "binding", "invoke", "validation"])
+def test_structured_agent_recovers_on_alternate_provider(monkeypatch, failure):
+    calls = []
+
+    class Chat:
+        def __init__(self, provider):
+            self.provider = provider
+
+        def with_structured_output(self, schema, **kwargs):
+            assert schema is StructuredQuerySchema
+            if self.provider == "groq" and failure == "binding":
+                raise NotImplementedError
+            if self.provider == "huggingface":
+                assert kwargs == {"method": "json_schema"}
+
+            def reply(_prompt):
+                calls.append(self.provider)
+                if self.provider == "groq":
+                    if failure == "invoke":
+                        raise TimeoutError
+                    return {"intent": "invalid"}
+                return {"domain": "from alternate"}
+
+            return RunnableLambda(reply)
+
+    def get_model(provider, **_kwargs):
+        if failure == "init" and provider == "groq":
+            raise LLMProviderError("Unavailable")
+        return Chat(provider)
+
+    monkeypatch.setattr(model, "get_llm", get_model)
+    result = run(create_initial_state("Compare algorithms"))
+    assert result["structured_query"]["domain"] == "from alternate"
+    assert calls[-1] == "huggingface"
+    assert "huggingface" in result["agent_execution_results"][0]["reason"]
+
+
+def test_structured_primary_survives_incompatible_fallback(monkeypatch):
+    class Chat:
+        def with_structured_output(self, schema):
+            return RunnableLambda(lambda _: schema(domain="primary works"))
+
+    monkeypatch.setattr(
+        model, "get_llm", lambda provider, **_: Chat() if provider == "groq" else object()
+    )
+    result = run(create_initial_state("Compare algorithms"))
+    assert result["structured_query"]["domain"] == "primary works"
+    assert result["agent_execution_results"][0]["status"] == "completed"
+
+
+def test_no_compatible_models_fails_explicitly(monkeypatch):
+    monkeypatch.setattr(model, "get_llm", lambda **_: object())
+    with pytest.raises(LLMProviderError):
+        get_llm_with_fallback(schema=StructuredQuerySchema)

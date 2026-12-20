@@ -51,3 +51,4 @@ Thumbs.db
 # Local agent tooling (Streamlit skill symlinks)
 .agents/
 .claude/
+.streamlit/

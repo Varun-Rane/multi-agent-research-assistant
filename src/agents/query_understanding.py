@@ -8,11 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from src.graph.state import ResearchState
-from src.llm.model import LLMProviderError, get_llm_with_fallback
-from src.llm.prompts import build_agent_prompt
-from src.utils.logging_config import get_logger
-
-logger = get_logger("agents.query_understanding")
+from src.llm.model import invoke_agent_llm
 
 IntentType = Literal[
     "exploratory_survey",
@@ -63,8 +59,7 @@ def _heuristic_understand_query(
     elif any(kw in lower for kw in ("verify", "true that", "fact check", "is it accurate")):
         intent = "factual_verification"
     elif any(
-        str(d.get("file_type", "")).lower() in {"csv", "xlsx", "xls"}
-        for d in uploaded_docs
+        str(d.get("file_type", "")).lower() in {"csv", "xlsx", "xls"} for d in uploaded_docs
     ) and any(kw in lower for kw in ("csv", "dataset", "trend", "correlation", "average", "data")):
         intent = "data_analysis"
 
@@ -83,39 +78,29 @@ def _heuristic_understand_query(
     )
 
 
-def run(state: ResearchState, *, llm: Any = None) -> dict[str, Any]:
+def run(state: ResearchState, *, llm: Any = None) -> ResearchState:
     """Analyze the raw user query into structured intent, scope, and clarifications."""
     query = state.get("user_query", "").strip()
     uploaded_docs = state.get("uploaded_documents") or []
     history = state.get("conversation_history") or []
 
-    parsed: StructuredQuerySchema | None = None
-    active_llm = llm
-    if active_llm is None:
-        try:
-            active_llm = get_llm_with_fallback(tier="fast", temperature=0.0)
-        except LLMProviderError as exc:
-            logger.info("LLM unavailable for Query Understanding (%s); using heuristic.", exc)
-
-    if active_llm is not None and len(query) >= 3:
-        try:
-            prompt = build_agent_prompt(
-                "query_understanding",
-                "User Query: {query}\n"
-                "Uploaded Documents: {docs}\n"
-                "Recent Conversation Turns: {history}",
-            )
-            structured_runner = active_llm.with_structured_output(StructuredQuerySchema)
-            chain = prompt | structured_runner
-            parsed = chain.invoke(
-                {
-                    "query": query,
-                    "docs": [d.get("file_name", "unknown") for d in uploaded_docs],
-                    "history": history[-4:],
-                }
-            )
-        except Exception as exc:
-            logger.warning("Structured LLM query understanding failed (%s); falling back.", exc)
+    parsed = None
+    event = {"agent": "query_understanding", "status": "completed"}
+    if len(query) >= 3:
+        parsed, event = invoke_agent_llm(
+            "query_understanding",
+            "User Query: {query}\nUploaded Documents: {docs}\nRecent Conversation Turns: {history}",
+            {
+                "query": query,
+                "docs": [d.get("file_name", "unknown") for d in uploaded_docs],
+                "history": history[-4:],
+            },
+            tier="fast",
+            temperature=0.0,
+            schema=StructuredQuerySchema,
+            fallback="Used rule-based query parsing.",
+            llm=llm,
+        )
 
     if parsed is None:
         parsed = _heuristic_understand_query(query, uploaded_docs)
@@ -124,6 +109,7 @@ def run(state: ResearchState, *, llm: Any = None) -> dict[str, Any]:
     structured_dict["raw_query"] = query
 
     return {
+        "agent_execution_results": [event],
         "structured_query": structured_dict,
         "needs_clarification": parsed.needs_clarification,
         "clarification_questions": parsed.clarification_questions,

@@ -126,14 +126,15 @@ def test_specialist_verification_critic_and_report_agents(tmp_path: Path) -> Non
     state["web_evidence"] = w_out["web_evidence"]
     state["academic_evidence"] = a_out["academic_evidence"]
     state["data_analysis_results"] = d_out["data_analysis_results"]
-    state["sources"] = (
-        k_out["sources"] + w_out["sources"] + a_out["sources"] + d_out["sources"]
-    )
+    state["sources"] = k_out["sources"] + w_out["sources"] + a_out["sources"] + d_out["sources"]
 
     v_out = verification_agent.run(state)
     state.update(v_out)
-    assert len(state["verified_claims"]) == 4
-    assert state["current_route"] == "sufficient"
+    # The uploaded latency table alone says nothing about FAISS.
+    assert len(state["verified_claims"]) == 3
+    assert len(state["unsupported_claims"]) == 1
+    assert "bench.csv" in state["unsupported_claims"][0]["claim"]
+    assert state["current_route"] == "needs_more_research"
 
     c_out = critic_agent.run(state)
     assert c_out["research_iteration"] == 1
@@ -145,13 +146,14 @@ def test_specialist_verification_critic_and_report_agents(tmp_path: Path) -> Non
         export_dir=tmp_path / "exports",
     )
     state.update(rep_out)
-    assert state["completion_status"] == "completed"
+    assert state["completion_status"] == "degraded"
+    assert "Degraded execution" in Path(state["report_artifacts"]["md"]).read_text("utf-8")
     assert Path(state["report_artifacts"]["md"]).is_file()
     assert Path(state["report_artifacts"]["pdf"]).is_file()
     assert Path(state["report_artifacts"]["docx"]).is_file()
 
     eval_scores = evaluate_research_run(state)
-    assert eval_scores["grounding_score"] == 1.0
+    assert eval_scores["grounding_score"] == 0.75
     assert eval_scores["citation_precision"] == 1.0
 
 
