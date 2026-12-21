@@ -21,6 +21,10 @@ class LLMProviderError(RuntimeError):
     """Raised when an LLM provider cannot be initialized due to missing config."""
 
 
+class ModelUnavailableError(LLMProviderError):
+    """Groq did not recognize a configured model for this account."""
+
+
 class LLMSettings(BaseSettings):
     """Read .env and environment variables without exposing secrets in logs."""
 
@@ -36,8 +40,8 @@ class LLMSettings(BaseSettings):
     request_timeout_seconds: int = Field(default=30, ge=5, le=300, alias="REQUEST_TIMEOUT_SECONDS")
 
     groq_api_key: SecretStr | None = Field(default=None, alias="GROQ_API_KEY")
-    groq_model_primary: str = Field(default="llama-3.3-70b-versatile", alias="GROQ_MODEL_PRIMARY")
-    groq_model_fast: str = Field(default="llama-3.1-8b-instant", alias="GROQ_MODEL_FAST")
+    groq_model_primary: str = Field(default="openai/gpt-oss-120b", alias="GROQ_MODEL_PRIMARY")
+    groq_model_fast: str = Field(default="openai/gpt-oss-20b", alias="GROQ_MODEL_FAST")
 
     huggingfacehub_api_token: SecretStr | None = Field(
         default=None, alias="HUGGINGFACEHUB_API_TOKEN"
@@ -137,6 +141,7 @@ def ask_with_fallback(prompt, inputs, tier: ModelTier, temperature: float, schem
     else:
         choices.append(("groq", tier))
 
+    missing_model = False
     for index, (provider, model_tier) in enumerate(choices):
         try:
             model = get_llm(
@@ -147,7 +152,11 @@ def ask_with_fallback(prompt, inputs, tier: ModelTier, temperature: float, schem
             return answer, alternate
         except Exception as exc:
             # Never put credentials or request bodies from provider errors in the report.
+            if provider == "groq" and getattr(exc, "code", None) == "model_not_found":
+                missing_model = True
             logger.debug("Skipping %s (%s)", provider, type(exc).__name__)
+    if missing_model:
+        raise ModelUnavailableError("Check GROQ_MODEL_PRIMARY and GROQ_MODEL_FAST in .env.")
     raise LLMProviderError("No compatible LLM provider returned an answer.")
 
 
@@ -175,5 +184,8 @@ def invoke_agent_llm(
     except Exception as exc:
         kind = type(exc).__name__
         logger.warning("%s LLM unavailable (%s). %s", agent, kind, fallback)
-        event.update(status="degraded", error_type=kind, reason=f"LLM unavailable. {fallback}")
+        reason = "LLM unavailable."
+        if isinstance(exc, ModelUnavailableError):
+            reason += " Check GROQ_MODEL_PRIMARY and GROQ_MODEL_FAST in .env."
+        event.update(status="degraded", error_type=kind, reason=f"{reason} {fallback}")
         return None, event

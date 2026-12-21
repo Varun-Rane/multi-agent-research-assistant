@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
+from src.agents.verification import comparison_gap
 from src.llm import invoke_agent_llm
 from src.metrics import extract_inline_citations
 from src.state import CompletionStatus, ResearchState
@@ -28,20 +30,26 @@ def _format_references(sources: list[dict[str, Any]]) -> list[str]:
 
 
 def dataset_table(ds: dict) -> list[str]:
-    lines = []
-    lines.append(f"### {ds.get('file_name', 'Dataset')} [{ds['source_id']}]")
-    lines.append(f"Rows · {ds['row_count']}  |  Columns · {ds['column_count']}")
+    lines = [
+        f"### {ds.get('file_name', 'Dataset')} [{ds['source_id']}]",
+        f"Rows · {ds['row_count']}  |  Columns · {ds['column_count']}",
+    ]
     numeric = ds.get("numeric_summary") or {}
-    if numeric:
-        lines.append("")
-        lines.append("| Column | Count | Mean | Std | Min | Median | Max |")
-        lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
-        for col, stats in numeric.items():
-            lines.append(
-                f"| {col} | {stats.get('count', 0)} | {stats.get('mean', '-')} | "
-                f"{stats.get('std', '-')} | {stats.get('min', '-')} | "
-                f"{stats.get('median', '-')} | {stats.get('max', '-')} |"
-            )
+    if not numeric:
+        return lines
+
+    lines.extend(
+        [
+            "",
+            "| Column | Count | Mean | Std | Min | Median | Max |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for column, stats in numeric.items():
+        cells = [str(column), str(stats.get("count", 0))]
+        for metric in ("mean", "std", "min", "median", "max"):
+            cells.append(str(stats.get(metric, "-")))
+        lines.append("| " + " | ".join(cells) + " |")
     return lines
 
 
@@ -51,7 +59,7 @@ def _build_deterministic_report(state: ResearchState) -> str:
     unsupported = state.get("unsupported_claims") or []
     contradictions = state.get("contradictions") or []
     cited = {sid for item in verified for sid in item.get("source_ids", [])}
-    # Refinement can profile a dataset more than once. Report each cited table once.
+    # Report each cited table once, including when reopening older checkpoints.
     data_results = {
         ds["source_id"]: ds
         for ds in state.get("data_analysis_results", [])
@@ -105,9 +113,32 @@ def report_warnings(state: ResearchState):
         warnings.append(f"Failed agents include {', '.join(sorted(failures))}.")
     if state.get("unsupported_claims") or state.get("contradictions"):
         warnings.append("Some claims or contradictions remain unresolved.")
-    if state.get("current_route") == "needs_more_research":
+    if state.get("stop_reason"):
+        warnings.append(state["stop_reason"])
+    elif state.get("current_route") == "needs_more_research":
         warnings.append("Verification found insufficient evidence.")
     return warnings, failures
+
+
+def _numbers(text: str) -> set[str]:
+    """Ignore citation IDs, links and list numbering when checking reported values."""
+    text = re.sub(r"\[[^\]]+\]|https?://\S+|(?m:^\s*\d+[.)]\s+)", " ", text)
+    return set(re.findall(r"(?<![\w.])-?\d+(?:\.\d+)?%?", text))
+
+
+def _supported_numbers(report: str, verified: list[dict]) -> bool:
+    """Check numeric statements against the cited findings on that line."""
+    by_source: dict[str, set[str]] = {}
+    for claim in verified:
+        for sid in claim.get("source_ids", []):
+            by_source.setdefault(sid, set()).update(_numbers(claim["claim"]))
+    report_ids = extract_inline_citations(report)
+    for line in report.splitlines():
+        ids = extract_inline_citations(line) or report_ids
+        supported = set().union(*(by_source.get(sid, set()) for sid in ids))
+        if not _numbers(line) <= supported:
+            return False
+    return True
 
 
 def draft_report(state: ResearchState, llm):
@@ -126,7 +157,9 @@ def draft_report(state: ResearchState, llm):
             "verified": json.dumps(verified),
             "unsupported": json.dumps((state.get("unsupported_claims") or [])[:10]),
             "contradictions": json.dumps((state.get("contradictions") or [])[:10]),
-            "sources": json.dumps(sources),
+            "sources": json.dumps(
+                [{k: v for k, v in s.items() if k != "file_path"} for s in sources]
+            ),
         },
         tier="primary",
         temperature=0.2,
@@ -135,11 +168,15 @@ def draft_report(state: ResearchState, llm):
     )
     if markdown_report:
         refs = set(extract_inline_citations(markdown_report))
-        if not refs or not refs <= allowed:
+        problem = ""
+        if not refs or not refs <= allowed or comparison_gap(state, refs):
+            problem = "Missing or invalid citations."
+        elif not _supported_numbers(markdown_report, verified):
+            problem = "A reported number was missing from the cited findings."
+        if problem:
             markdown_report = None
             event.update(
-                status="degraded",
-                reason="Missing or invalid citations. Used the deterministic report template.",
+                status="degraded", reason=f"{problem} Used the deterministic report template."
             )
     return markdown_report, event
 
@@ -156,7 +193,9 @@ def write_report(
     warnings, failures = report_warnings(state)
     markdown_report = None
     event = {"agent": "report", "status": "completed"}
-    if not verified:
+    if state.get("comparison_gap"):
+        warnings.append(state["comparison_gap"])
+    elif not verified:
         warnings.append("No verified findings are available. No synthesis was attempted.")
     else:
         markdown_report, event = draft_report(state, llm)
@@ -166,6 +205,11 @@ def write_report(
     if not markdown_report:
         markdown_report = _build_deterministic_report(state)
 
+    reason = state.get("stop_reason", "")
+    if state.get("current_route") == "sufficient":
+        reason = "Verification found sufficient evidence."
+    elif not reason and state.get("research_iteration", 0) >= state.get("max_iterations", 3):
+        reason = "Reached the configured limit for extra research rounds."
     status: CompletionStatus = "completed"
     if warnings:
         status = "failed" if failures and not verified else "degraded"
@@ -184,6 +228,7 @@ def write_report(
     event["exported_formats"] = list(files)
     return {
         "final_answer": markdown_report,
+        "stop_reason": reason,
         "report_artifacts": {fmt: str(path) for fmt, path in files.items()},
         "completion_status": status,
         "agent_execution_results": [event],

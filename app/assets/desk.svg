@@ -1,21 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 120" width="256" height="120" fill="none">
   <defs>
     <linearGradient id="left" x2=".85" y2="1">
-      <stop stop-color="#b9f6e6"/><stop offset="1" stop-color="#3fb5a3"/>
+      <stop stop-color="#D2C8FF"/><stop offset="1" stop-color="#9080EF"/>
     </linearGradient>
     <linearGradient id="right" x2=".2" y2="1">
-      <stop stop-color="#e3fff5"/><stop offset="1" stop-color="#86ddc7"/>
+      <stop stop-color="#F2EFFF"/><stop offset="1" stop-color="#BCAFFF"/>
     </linearGradient>
   </defs>
   <g stroke-linecap="round" stroke-linejoin="round">
-    <path d="M57 87c-68-4 3-45 54-53s150 2 101 27" stroke="#71beb5" stroke-dasharray="3 6" stroke-width="1.5"/>
-    <path d="M63 60q34-4 65 16 29-20 65-16l7 35q-39-2-72 13-34-15-72-13z" fill="#0d736a" stroke="#0d736a" stroke-width="4"/>
-    <path d="M69 49q33 3 59 20 26-17 59-20l6 40q-35 0-65 15-30-15-65-15z" fill="#f5fffc" stroke="#0a8878" stroke-width="2"/>
-    <path d="M77 38q30 3 51 25v40q-25-19-59-21z" fill="url(#left)" stroke="#07947e" stroke-width="2"/>
-    <path d="M179 38q-30 3-51 25v40q25-19 59-21z" fill="url(#right)" stroke="#07947e" stroke-width="2"/>
-    <path d="M86 54q19 5 31 16m-33-6q18 4 28 12m29-6q11-10 25-14m-25 24q12-10 30-15" stroke="#109987" stroke-width="2"/>
+    <path d="M57 87c-68-4 3-45 54-53s150 2 101 27" stroke="#978AE6" stroke-dasharray="3 6" stroke-width="1.5"/>
+    <path d="M63 60q34-4 65 16 29-20 65-16l7 35q-39-2-72 13-34-15-72-13z" fill="#4633AB" stroke="#4633AB" stroke-width="4"/>
+    <path d="M69 49q33 3 59 20 26-17 59-20l6 40q-35 0-65 15-30-15-65-15z" fill="#F8F7FF" stroke="#5443C7" stroke-width="2"/>
+    <path d="M77 38q30 3 51 25v40q-25-19-59-21z" fill="url(#left)" stroke="#6751D0" stroke-width="2"/>
+    <path d="M179 38q-30 3-51 25v40q25-19 59-21z" fill="url(#right)" stroke="#6751D0" stroke-width="2"/>
+    <path d="M86 54q19 5 31 16m-33-6q18 4 28 12m29-6q11-10 25-14m-25 24q12-10 30-15" stroke="#5941BE" stroke-width="2"/>
     <path d="M139 4q2 18 19 20-17 2-19 20-2-18-19-20 17-2 19-20" fill="#ffca62" stroke="#e8a436" stroke-width="1.5"/>
-    <path d="M101 17q1 8 10 10-9 1-10 10-1-9-10-10 9-2 10-10M212 68q1 7 8 8-7 1-8 8-1-7-8-8 7-1 8-8" fill="#41bcaa"/>
-    <circle cx="44" cy="59" r="3.7" fill="#f4b351"/><circle cx="184" cy="22" r="3.4" fill="#64cdb4"/>
+    <path d="M101 17q1 8 10 10-9 1-10 10-1-9-10-10 9-2 10-10M212 68q1 7 8 8-7 1-8 8-1-7-8-8 7-1 8-8" fill="#35C8AD"/>
+    <circle cx="44" cy="59" r="3.7" fill="#f4b351"/><circle cx="184" cy="22" r="3.4" fill="#A495FE"/>
   </g>
 </svg>

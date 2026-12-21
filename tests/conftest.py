@@ -5,7 +5,8 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def offline_providers(monkeypatch):
+def offline_providers(monkeypatch, tmp_path):
+    monkeypatch.setenv("CHECKPOINT_DB_PATH", str(tmp_path / "test.sqlite"))
     # Empty process variables take precedence over settings in a developer's .env.
     monkeypatch.setenv("GROQ_API_KEY", "")
     monkeypatch.setenv("HUGGINGFACEHUB_API_TOKEN", "")

@@ -164,7 +164,16 @@ def test_successful_report_and_visible_upstream_failure():
     assert "10 MWh" in partial["final_answer"]
 
 
-@pytest.mark.parametrize("response", ["", None, "An unsupported report [bogus]", "No citations"])
+@pytest.mark.parametrize(
+    "response",
+    [
+        "",
+        None,
+        "An unsupported report [bogus]",
+        "No citations",
+        "Solar energy production was 999 MWh. [one]",
+    ],
+)
 def test_invalid_report_falls_back_explicitly(response, tmp_path):
     result = write_report(
         _verified_state(),
@@ -176,6 +185,7 @@ def test_invalid_report_falls_back_explicitly(response, tmp_path):
     assert "deterministic report template" in result["final_answer"]
     assert "10 MWh" in result["final_answer"]
     assert "[bogus]" not in result["final_answer"]
+    assert "999" not in result["final_answer"]
     assert next(tmp_path.glob("*.md")).read_text("utf-8") == result["final_answer"]
 
 
@@ -218,3 +228,55 @@ def test_repeated_dataset_is_reported_once_and_rejected_text_is_not_a_finding():
     assert "Unrelated example passage" not in report
     assert report.count("### bench.csv") == 1
     assert report.index("mean of latency") < report.index("Degraded execution")
+
+
+def test_metric_matching_ignores_filename_and_column_list():
+    state = create_initial_state("Compare mean accuracy and latency in my benchmark dataset.")
+    state["sources"] = [{"source_id": "data", "type": "dataset"}]
+    state["data_analysis_results"] = [
+        {
+            "source_id": "data",
+            "agent": "data_analysis",
+            "file_name": "accuracy.csv",
+            "row_count": 2,
+            "column_count": 3,
+            "columns": ["accuracy", "latency", "size"],
+            "numeric_summary": {
+                "accuracy": {"mean": 0.85},
+                "latency": {"mean": 30},
+                "size": {"mean": 50},
+            },
+        }
+    ]
+    findings = verify(state)["verified_claims"]
+    assert [item["claim"] for item in findings] == [
+        "The mean of accuracy in accuracy.csv is 0.85.",
+        "The mean of latency in accuracy.csv is 30.",
+    ]
+
+
+def test_benchmark_report_requires_both_source_types():
+    state = create_initial_state("Compare my uploaded benchmark results with published papers.")
+    state["sources"] = [
+        {"source_id": "csv", "type": "dataset"},
+        {"source_id": "paper", "type": "academic"},
+    ]
+    state["verified_claims"] = [
+        {"claim": "Dataset metric.", "source_ids": ["csv"]},
+        {"claim": "Study metric.", "source_ids": ["paper"]},
+    ]
+    partial = write_report(state, llm=RunnableLambda(lambda _: "Only the dataset [csv]"))
+    assert partial["completion_status"] == "degraded"
+    assert "Only the dataset" not in partial["final_answer"]
+    complete = write_report(state, llm=RunnableLambda(lambda _: "Dataset [csv] and study [paper]"))
+    assert complete["completion_status"] == "completed"
+
+
+def test_report_cannot_swap_numbers_across_valid_citations():
+    state = _verified_state()
+    state["verified_claims"].append({"claim": "Wind output was 5 MWh.", "source_ids": ["two"]})
+    swapped = "Solar production was 5 MWh. [one]\nWind output was 10 MWh. [two]"
+    result = write_report(state, llm=RunnableLambda(lambda _: swapped))
+    assert "A reported number" in result["final_answer"]
+    assert swapped not in result["final_answer"]
+    assert "Solar energy production was 10 MWh. [one]" in result["final_answer"]

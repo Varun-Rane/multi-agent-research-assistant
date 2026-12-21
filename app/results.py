@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from functools import partial
-from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
 
@@ -11,16 +10,16 @@ import streamlit as st
 
 from src.metrics import evaluate_research_run
 from src.state import ResearchState
-from src.tools.document_tools import EXPORTERS
+from src.tools.document_tools import export_report_files
 
 
 def _download(report: str, extension: str) -> bytes:
     """Build just the requested file without sharing report paths between sessions."""
     if extension == "md":
         return report.encode("utf-8")
-    export = EXPORTERS[extension]
     with TemporaryDirectory() as folder:
-        return export(report, Path(folder) / f"report.{extension}").read_bytes()
+        files = export_report_files(report, export_dir=folder, formats=[extension])
+        return files[extension].read_bytes()
 
 
 def _export_menu(report: str) -> None:
@@ -131,6 +130,8 @@ def _sources(state: dict[str, Any]) -> None:
 
 def format_agent_status_rows(state: dict) -> list[dict]:
     fields = (
+        "task_id",
+        "target_agent",
         "chunks_retrieved",
         "results_kept",
         "papers_found",
@@ -185,6 +186,11 @@ def _details(state: dict[str, Any]) -> None:
         "Verification checks whether passages match the question and support each claim. "
         "The sources themselves can still be wrong."
     )
+    if reason := state.get("stop_reason"):
+        st.write(reason)
+    if gap := state.get("verification_gap"):
+        st.caption("Verifier’s assessment")
+        st.text(gap)
     for conflict in state.get("contradictions") or []:
         st.warning(f"{conflict.get('topic', 'Conflict')} · {conflict.get('description', '')}")
     for error in state.get("errors") or []:
@@ -213,7 +219,19 @@ def _details(state: dict[str, Any]) -> None:
     if plan := state.get("research_plan"):
         with st.expander("Research plan", on_change="rerun") as tasks:
             if tasks.open:
-                st.dataframe(plan, hide_index=True, alt="Planned tasks and specialist assignments")
+                rows = [
+                    {
+                        "Round": task.get("round", 0) + 1,
+                        "Status": task.get("status", "pending"),
+                        "Specialist": task.get("agent"),
+                        "Task": task.get("description"),
+                        "ID": task.get("task_id"),
+                        "Depends on": ", ".join(task.get("dependencies") or []),
+                        "Notes": task.get("reason", ""),
+                    }
+                    for task in plan
+                ]
+                st.dataframe(rows, hide_index=True, alt="Task outcomes, dependencies and failures")
 
 
 def _notice(state: dict[str, Any]) -> None:
@@ -228,8 +246,12 @@ def _notice(state: dict[str, Any]) -> None:
             reason = "Sources disagree on some findings."
         elif state.get("errors") or any(e.get("status") == "failed" for e in events):
             reason = "One or more research steps failed."
+        elif any(e.get("error_type") == "ModelUnavailableError" for e in events):
+            reason = "Groq could not find a configured model. Check the model IDs in .env."
         elif any("LLM unavailable" in str(e.get("reason")) for e in events):
             reason = "The AI model was unavailable for some steps."
+        if state.get("comparison_gap"):
+            reason = state["comparison_gap"]
         st.warning(f"Research finished with limitations. {reason} See Run details.")
 
 

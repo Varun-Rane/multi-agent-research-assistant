@@ -51,6 +51,22 @@ def _source_dedup_key(source: dict[str, Any]) -> str:
     return f"title:{title}" if title else ""
 
 
+def merge_evidence(previous: list[dict], incoming: list[dict]) -> list[dict]:
+    """Ignore repeated hits even when a provider changes rank or retrieval time."""
+    seen = set()
+    result = []
+    for item in previous + incoming:
+        text = (
+            item.get("content") or item.get("excerpt") or item.get("abstract") or item.get("text")
+        )
+        key = (item.get("source_id"), " ".join(str(text or "").split()))
+        if key[0] and key in seen:
+            continue
+        seen.add(key)
+        result.append(item)
+    return result
+
+
 class ResearchState(TypedDict, total=False):
     """Typed shared state passed across all nodes in the LangGraph workflow."""
 
@@ -71,12 +87,13 @@ class ResearchState(TypedDict, total=False):
     current_route: str
     selected_agents: list[str]
     allowed_agents: list[str] | None
+    research_mode: str | None
 
     # Parallel Accumulated Evidence
-    rag_evidence: Annotated[list[dict[str, Any]], operator.add]
-    web_evidence: Annotated[list[dict[str, Any]], operator.add]
-    academic_evidence: Annotated[list[dict[str, Any]], operator.add]
-    data_analysis_results: Annotated[list[dict[str, Any]], operator.add]
+    rag_evidence: Annotated[list[dict[str, Any]], merge_evidence]
+    web_evidence: Annotated[list[dict[str, Any]], merge_evidence]
+    academic_evidence: Annotated[list[dict[str, Any]], merge_evidence]
+    data_analysis_results: Annotated[list[dict[str, Any]], merge_evidence]
     agent_execution_results: Annotated[list[dict[str, Any]], operator.add]
     sources: Annotated[list[dict[str, Any]], merge_sources]
 
@@ -85,6 +102,8 @@ class ResearchState(TypedDict, total=False):
     unsupported_claims: list[dict[str, Any]]
     contradictions: list[dict[str, Any]]
     critic_feedback: dict[str, Any]
+    comparison_gap: str
+    verification_gap: str
 
     # Synthesis & Output
     final_answer: str
@@ -93,6 +112,8 @@ class ResearchState(TypedDict, total=False):
     # Control, Bounds, Errors
     research_iteration: int
     max_iterations: int
+    evidence_count: int
+    stop_reason: str
     errors: Annotated[list[dict[str, Any]], operator.add]
     completion_status: CompletionStatus
 
@@ -123,6 +144,7 @@ def create_initial_state(
         current_route="start",
         selected_agents=[],
         allowed_agents=allowed_agents,
+        research_mode=None,
         rag_evidence=[],
         web_evidence=[],
         academic_evidence=[],
@@ -133,10 +155,14 @@ def create_initial_state(
         unsupported_claims=[],
         contradictions=[],
         critic_feedback={},
+        comparison_gap="",
+        verification_gap="",
         final_answer="",
         report_artifacts={},
         research_iteration=0,
         max_iterations=max_iterations,
+        evidence_count=0,
+        stop_reason="",
         errors=[],
         completion_status="pending",
     )
@@ -153,13 +179,9 @@ def start_research(state: ResearchState) -> dict[str, Any]:
         requires_human_approval=state.get("requires_human_approval", False),
     )
     # Empty lists alone would append nothing to the previous checkpoint.
+    reset = (*EVIDENCE_FIELDS, "agent_execution_results", "sources", "errors")
     return {
         **fresh,
-        "rag_evidence": Overwrite([]),
-        "web_evidence": Overwrite([]),
-        "academic_evidence": Overwrite([]),
-        "data_analysis_results": Overwrite([]),
-        "agent_execution_results": Overwrite([]),
-        "sources": Overwrite([]),
-        "errors": Overwrite([]),
+        "research_mode": state.get("research_mode"),
+        **{field: Overwrite([]) for field in reset},
     }

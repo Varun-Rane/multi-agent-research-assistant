@@ -30,7 +30,7 @@ def test_cost_tracker_and_token_extraction() -> None:
     assert extract_token_usage(SimpleNamespace())["total_tokens"] is None
 
     tracker = CostTracker()
-    with tracker.track("planner", provider="groq", model="llama-3.1-8b-instant") as ctx:
+    with tracker.track("planner", provider="groq", model="test-fast") as ctx:
         ctx["response"] = msg
     summary = tracker.summary()
     assert summary["total_calls"] == 1

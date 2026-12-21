@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -193,25 +194,43 @@ def render_data_analysis() -> None:
 
 
 def render_research_history() -> None:
-    """Section 5: Inspect SQLite checkpoint history per thread."""
+    """Browse saved conversations and reopen the selected thread."""
     st.title("Research history", anchor=False)
-    st.caption("Look up saved questions and research steps by thread ID.")
-
-    lookup_thread = st.text_input(
-        "Thread ID",
-        value=st.session_state["thread_id"],
-        key="history_thread_lookup",
+    chats = st.session_state.get("chats", [])
+    if not chats:
+        st.info("Ask a question in Assistant to start your first chat.")
+        return
+    query = (
+        st.text_input(
+            "Search chats",
+            placeholder="Search by latest question or thread ID",
+            icon=":material/search:",
+        )
+        .strip()
+        .casefold()
     )
-    if st.button("Load history", icon=":material/history:"):
-        saver = get_sqlite_checkpointer()
-        with closing(saver.conn):
-            st.session_state["history_snapshots"] = list_thread_history(saver, lookup_thread)
-
-    snapshots = st.session_state.get("history_snapshots") or []
-    if snapshots:
-        st.dataframe(snapshots, alt="Saved queries and workflow status for the selected thread")
-    elif "history_snapshots" in st.session_state:
-        st.info("No saved runs for this thread.")
+    matches = [
+        c for c in chats if query in c["title"].casefold() or query in c["thread_id"].casefold()
+    ]
+    if not matches:
+        st.caption("No chats match your search.")
+    for chat in matches:
+        thread = chat["thread_id"]
+        timestamp = datetime.fromisoformat(chat["updated"]).astimezone()
+        with st.container(border=True, gap="xsmall"):
+            if st.button(
+                chat["title"][:160], key=f"open_{thread}", icon=":material/forum:", type="tertiary"
+            ):
+                st.session_state.open_chat_id = thread
+                st.rerun()
+            status = chat["status"].replace("_", " ").capitalize()
+            st.caption(f"{timestamp:%d %b %Y · %H:%M}  ·  {status}")
+            with st.expander("Research steps", key=f"steps_{thread}", on_change="rerun") as steps:
+                if steps.open:
+                    saver = get_sqlite_checkpointer()
+                    with closing(saver.conn):
+                        snapshots = list_thread_history(saver, thread)
+                    st.dataframe(snapshots, alt="Recent research steps in the selected chat")
 
 
 def render_settings() -> None:

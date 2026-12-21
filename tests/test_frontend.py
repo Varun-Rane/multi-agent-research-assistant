@@ -64,7 +64,14 @@ def test_streamlit_app_renders_all_six_sections() -> None:
     at.run()
     assert not at.exception
 
-    assert [link.value for link in at.sidebar.page_link] == list(SECTIONS)
+    assert [link.value for link in at.sidebar.page_link] == [
+        "Assistant",
+        "All chats",
+        "Documents",
+        "Papers",
+        "Data analysis",
+        "Settings",
+    ]
     assert at.chat_input(key="research_question")
     for section, (render, _) in SECTIONS.items():
         if section == "Assistant":
@@ -207,3 +214,137 @@ def test_data_page_uses_one_upload_for_multiple_calculations(tmp_path, monkeypat
     at.button[0].click().run()
     assert not at.exception and "Blocked" in at.error[0].value
     assert len(list(tmp_path.rglob("scores.csv"))) == 1
+
+
+def test_open_saved_chat_in_new_session_and_continue_with_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    at = AppTest.from_file("../app/main.py", default_timeout=30).run()
+    at.selectbox(key="research_mode").select("Files only").run()
+    at.file_uploader[0].upload("data.csv", b"latency\n10\n20\n30\n", "text/csv").run()
+    at.chat_input(key="research_question").set_value("What is the mean latency?").run()
+    original = at.session_state["thread_id"]
+    first = at.session_state["chat_messages"].copy()
+    assert len(first) == 2
+    at = AppTest.from_file("../app/main.py", default_timeout=30).run()
+    assert not at.session_state["chat_messages"]
+    at.button(key=f"recent_{original}").click().run()
+    assert not at.exception
+    assert at.session_state["thread_id"] == original
+    assert at.session_state["chat_messages"] == first
+    assert at.session_state["research_mode"] == "Files only"
+    assert [m.value for m in at.metric] == ["20.0"]
+    at.chat_input(key="research_question").set_value("What is the max latency?").run()
+    assert not at.exception
+    assert [m.value for m in at.metric] == ["30.0"]
+    result = at.session_state["last_research_state"]
+    assert result["conversation_history"] == first
+    assert len(result["data_analysis_results"]) == 1
+    at.button(key="new_research").click().run()
+    assert not at.session_state["uploaded_docs_meta"]
+    at.button(key=f"recent_{original}").click().run()
+    assert not at.exception
+    assert len(at.session_state["chat_messages"]) == 4
+    assert len(at.session_state["chats"]) == 1
+    assert at.session_state["chats"][0]["title"] == "What is the max latency?"
+
+
+def test_open_paused_chat_in_new_session_and_resume():
+    at = AppTest.from_file("../app/main.py", default_timeout=30).run()
+    at.selectbox(key="research_mode").select("Files only").run()
+    at.checkbox(key="enable_hitl").check().run()
+    at.chat_input(key="research_question").set_value("RAG").run()
+    original = at.session_state["thread_id"]
+    at = AppTest.from_file("../app/main.py", default_timeout=30).run()
+    at.button(key=f"recent_{original}").click().run()
+    assert not at.exception and at.session_state["pending_interrupt"]
+    at.text_input(key="hitl_clarification_input").set_value("Compare retrieval methods")
+    at.button(key="resume_research").click().run()
+    assert not at.exception and not at.session_state["pending_interrupt"]
+    assert "Compare retrieval methods" in at.session_state["chat_messages"][0]["content"]
+    assert len(at.session_state["chat_messages"]) == 2
+
+
+def test_missing_upload_does_not_restore_stale_evidence(tmp_path, monkeypatch):
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    at = AppTest.from_file("../app/main.py", default_timeout=30).run()
+    at.selectbox(key="research_mode").select("Files only").run()
+    at.file_uploader[0].upload("old.csv", b"score\n2\n4\n", "text/csv").run()
+    at.chat_input(key="research_question").set_value("What is the mean score?").run()
+    original = at.session_state["thread_id"]
+    # The original upload directory is no longer available to this workspace.
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path / "new_uploads"))
+    at = AppTest.from_file("../app/main.py", default_timeout=30).run()
+    at.button(key=f"recent_{original}").click().run()
+    assert not at.exception
+    assert any("old.csv" in w.value for w in at.warning)
+    assert at.session_state["uploaded_docs_meta"] == []
+    at.chat_input(key="research_question").set_value("What is the max score?").run()
+    assert not at.exception
+    assert not at.session_state["last_research_state"]["verified_claims"]
+    assert not at.session_state["last_research_state"]["sources"]
+
+
+def test_documents_page_indexes_and_finds_the_uploaded_text(tmp_path, monkeypatch, embedder):
+    from src.tools import rag
+
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(rag, "SentenceTransformerEmbeddings", lambda: embedder)
+    at = AppTest.from_string(
+        "from app.views import render_document_intelligence\nrender_document_intelligence()",
+        default_timeout=25,
+    ).run()
+    at.file_uploader[0].upload("note.txt", b"Turbine output was 42 kW.", "text/plain").run()
+    at.button[0].click().run()
+    assert not at.exception and "Indexed 1" in at.success[0].value
+    at.text_input(key="rag_query_input").set_value("Turbine output").run()
+    assert "note.txt" in at.expander[0].label and "Page 1" in at.expander[0].label
+    assert any("42 kW" in m.value for m in at.markdown)
+
+
+def test_papers_page_keeps_partial_results_and_warns(monkeypatch):
+    from app import views
+    from src.tools.academic_search import AcademicPaper
+
+    paper = AcademicPaper(source_id="p", title="Sample study", abstract="A test abstract.")
+
+    def search(query, max_results):
+        assert query == "retrieval" and max_results == 2
+        return [paper], ["One source unavailable."]
+
+    monkeypatch.setattr(views, "search_academic", search)
+    at = AppTest.from_string(
+        "from app.views import render_academic_research\nrender_academic_research()",
+        default_timeout=25,
+    ).run()
+    at.text_input[0].set_value("retrieval")
+    at.number_input[0].set_value(2)
+    at.button[0].click().run()
+    assert not at.exception and "unavailable" in at.warning[0].value
+    assert "Sample study" in at.expander[0].label
+    assert any("A test abstract." in m.value for m in at.markdown)
+
+
+def test_settings_applies_provider():
+    settings = AppTest.from_string(
+        "from app.views import render_settings\nrender_settings()", default_timeout=25
+    ).run()
+    settings.selectbox[0].select("huggingface")
+    settings.button[0].click().run()
+    assert not settings.exception and settings.selectbox[0].value == "huggingface"
+
+
+def test_history_search_opens_matching_thread():
+    at = AppTest.from_string(
+        "import streamlit as st\nfrom app.views import render_research_history\n"
+        "if 'open_chat_id' not in st.session_state:\n    render_research_history()",
+        default_timeout=25,
+    )
+    at.session_state["chats"] = [
+        {"title": name, "thread_id": key, "status": "completed", "updated": "2026-01-01"}
+        for name, key in [("Recent research", "one"), ("Older question", "two")]
+    ]
+    at.run()
+    at.text_input[0].set_value("OLDER").run()
+    assert len(at.button) == 1
+    at.button(key="open_two").click().run()
+    assert not at.exception and at.session_state["open_chat_id"] == "two"

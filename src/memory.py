@@ -52,3 +52,47 @@ def list_thread_history(
             }
         )
     return snapshots
+
+
+def list_chats(saver: SqliteSaver, cache: dict | None = None) -> list[dict]:
+    """Read one title per thread. Keep only lightweight summaries between UI reruns."""
+    if cache is None:
+        cache = {}
+    rows = saver.conn.execute(
+        """SELECT thread_id, MAX(checkpoint_id) AS latest FROM checkpoints
+           WHERE checkpoint_ns = '' GROUP BY thread_id ORDER BY latest DESC"""
+    ).fetchall()
+    chats = []
+    for thread_id, latest in rows:
+        if cache.get(thread_id, {}).get("id") != latest:
+            checkpoint = saver.get(make_thread_config(thread_id))
+            if not checkpoint:
+                continue
+            state = checkpoint["channel_values"]
+            question = " ".join(state.get("user_query", "").split())
+            if not question:
+                continue
+            cache[thread_id] = {
+                "thread_id": thread_id,
+                "id": latest,
+                "title": question,
+                "updated": checkpoint["ts"],
+                "status": state.get("completion_status", "pending"),
+            }
+        chats.append(cache[thread_id])
+    return chats
+
+
+def chat_messages(saver: SqliteSaver, thread_id: str) -> list[dict[str, str]]:
+    """Read only finished turns, including chats from before the history screen existed."""
+    messages = []
+    for item in saver.list(make_thread_config(thread_id)):
+        # Each new graph input also contains a copy of the preceding result.
+        if item.metadata.get("source") != "loop":
+            continue
+        state = item.checkpoint["channel_values"]
+        if state.get("final_answer") and state.get("user_query"):
+            messages.append({"role": "assistant", "content": state["final_answer"]})
+            messages.append({"role": "user", "content": state["user_query"]})
+    messages.reverse()
+    return messages

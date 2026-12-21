@@ -43,17 +43,17 @@ def test_get_llm_raises_without_huggingface_token() -> None:
 def test_get_llm_builds_groq_model_with_tiers() -> None:
     settings = LLMSettings(
         _env_file=None,
-        GROQ_API_KEY=SecretStr("gsk_test_dummy_key_12345"),
-        GROQ_MODEL_PRIMARY="llama-3.3-70b-versatile",
-        GROQ_MODEL_FAST="llama-3.1-8b-instant",
+        GROQ_API_KEY=SecretStr("offline-test"),
+        GROQ_MODEL_PRIMARY="test-primary",
+        GROQ_MODEL_FAST="test-fast",
         LLM_TEMPERATURE=0.2,
         LLM_MAX_TOKENS=1024,
     )
     primary = get_llm(provider="groq", tier="primary", settings=settings)
     fast = get_llm(provider="groq", tier="fast", settings=settings)
 
-    assert getattr(primary, "model_name", None) == "llama-3.3-70b-versatile"
-    assert getattr(fast, "model_name", None) == "llama-3.1-8b-instant"
+    assert getattr(primary, "model_name", None) == "test-primary"
+    assert getattr(fast, "model_name", None) == "test-fast"
 
 
 def test_invalid_text_tries_fast_groq_before_huggingface(monkeypatch):
@@ -151,3 +151,18 @@ def test_no_compatible_models_fails_explicitly(monkeypatch):
     with pytest.raises(LLMProviderError):
         prompt = build_agent_prompt("query_understanding", "{question}")
         ask_with_fallback(prompt, {"question": "Research"}, "fast", 0.0, StructuredQuerySchema)
+
+
+def test_model_not_found_explains_which_settings_to_check(monkeypatch):
+    class UnknownModel(Exception):
+        code = "model_not_found"
+
+    def missing(**kwargs):
+        raise UnknownModel("private details")
+
+    monkeypatch.setattr(llm, "get_llm", missing)
+    result = understand_query(create_initial_state("Compare algorithms"))
+    event = result["agent_execution_results"][0]
+    assert event["status"] == "degraded"
+    assert "GROQ_MODEL_FAST" in event["reason"]
+    assert "private details" not in str(result)

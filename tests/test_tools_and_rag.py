@@ -7,6 +7,7 @@ from pathlib import Path
 import pandas as pd
 import pymupdf
 import pytest
+from docx import Document
 
 from src.tools.document_tools import (
     DocumentValidationError,
@@ -51,6 +52,13 @@ def test_file_validation_and_exports(tmp_path: Path) -> None:
     assert md_path.is_file()
     assert pdf_path.is_file() and pdf_path.stat().st_size > 0
     assert docx_path.is_file() and docx_path.stat().st_size > 0
+    paragraphs = Document(str(docx_path)).paragraphs
+    styles = [p.style.name for p in paragraphs if p.style]
+    assert styles == ["Heading 1", "Heading 2", "List Bullet"]
+    with pymupdf.open(pdf_path) as report:
+        text = report[0].get_text()
+        assert "Sample Report" in text and "[src1]" in text
+        assert "##" not in text
 
 
 def test_credibility_scoring() -> None:
@@ -79,6 +87,26 @@ def test_restricted_pandas_executor_and_profiler(tmp_path: Path) -> None:
 
     with pytest.raises(RestrictedExecutionError):
         run_restricted_pandas_analysis(df, "result = df.__class__.__bases__")
+
+
+def test_only_five_strongest_correlations_are_kept(tmp_path):
+    path = tmp_path / "measurements.csv"
+    df = pd.DataFrame(
+        {
+            "a": [1, 2, 3, 4],
+            "b": [4, 3, 2, 1],
+            "c": [2, 1, 4, 3],
+            "d": [1, 4, 2, 3],
+            "constant": [1, 1, 1, 1],
+        }
+    )
+    df.to_csv(path, index=False)
+    pairs = profile_tabular_dataset(path)["top_correlations"]
+    assert len(pairs) == 5
+    assert pairs[0] == {"col_a": "a", "col_b": "b", "pearson_r": -1.0}
+    assert all("constant" not in pair.values() for pair in pairs)
+    scores = [abs(pair["pearson_r"]) for pair in pairs]
+    assert scores == sorted(scores, reverse=True)
 
 
 def test_dataset_profile_keeps_statistics_without_copying_text_values(tmp_path: Path) -> None:

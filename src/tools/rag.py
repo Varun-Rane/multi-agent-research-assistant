@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import asdict, dataclass, field
@@ -50,9 +51,7 @@ def load_document(file_path: str | Path) -> list[LoadedDocumentPage]:
             metadata = {
                 "file_name": path.name,
                 "file_path": str(path),
-                "file_type": suffix[1:],
                 "page": number,
-                "total_pages": len(texts),
             }
             pages.append(LoadedDocumentPage(text, metadata))
     return pages
@@ -88,17 +87,16 @@ def chunk_pages(
     chunks: list[DocumentChunk] = []
     for page in pages:
         splits = splitter.split_text(page.text)
-        file_name = str(page.metadata.get("file_name", "document"))
+        # Two uploads can have the same name and different contents.
+        path = page.metadata.get("file_path") or page.metadata.get("file_name", "document")
+        document_id = hashlib.sha256(str(path).encode()).hexdigest()[:16]
         page_num = int(page.metadata.get("page", 1))
         for idx, split in enumerate(splits, start=1):
             cleaned = split.strip()
             if not cleaned:
                 continue
-            chunk_id = f"{file_name}:p{page_num}:c{idx}"
-            meta = dict(page.metadata)
-            meta["chunk_index"] = idx
-            meta["chunk_id"] = chunk_id
-            chunks.append(DocumentChunk(chunk_id=chunk_id, text=cleaned, metadata=meta))
+            chunk_id = f"{document_id}:p{page_num}:c{idx}"
+            chunks.append(DocumentChunk(chunk_id, cleaned, page.metadata.copy()))
 
     return chunks
 
@@ -168,12 +166,7 @@ class FAISSVectorStore:
         self.chunks.extend(chunks)
         return len(chunks)
 
-    def search(
-        self,
-        query: str,
-        *,
-        top_k: int = 5,
-    ) -> list[tuple[DocumentChunk, float]]:
+    def search(self, query: str, *, top_k: int = 5) -> list[tuple[DocumentChunk, float]]:
         """Return top-k matching chunks paired with cosine similarity scores."""
         if self.index is None or not self.chunks:
             return []
@@ -199,9 +192,9 @@ class FAISSVectorStore:
             raise ValueError("Cannot save an empty FAISSVectorStore.")
 
         faiss.write_index(self.index, str(out_dir / "index.faiss"))
-        payload: list[dict[str, Any]] = [asdict(chunk) for chunk in self.chunks]
+        payload = [asdict(chunk) for chunk in self.chunks]
         (out_dir / "chunks.json").write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
         )
         return out_dir
 

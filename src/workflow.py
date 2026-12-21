@@ -25,7 +25,11 @@ SPECIALISTS = {
 def route_after_query_understanding(
     state: ResearchState,
 ) -> Literal["clarification_gate", "research_planner"]:
-    if state.get("needs_clarification") and not state.get("human_approved"):
+    if (
+        state.get("requires_human_approval")
+        and state.get("needs_clarification")
+        and not state.get("human_approved")
+    ):
         return "clarification_gate"
     return "research_planner"
 
@@ -33,16 +37,15 @@ def route_after_query_understanding(
 def clarify(state: ResearchState) -> dict:
     """Pause for the user only if they enabled clarification."""
     query = state["user_query"]
-    if state.get("requires_human_approval"):
-        reply = interrupt(
-            {
-                "type": "clarification_required",
-                "questions": state.get("clarification_questions", []),
-                "original_query": query,
-            }
-        )
-        if reply and str(reply).strip():
-            query += f"\nClarification: {str(reply).strip()}"
+    reply = interrupt(
+        {
+            "type": "clarification_required",
+            "questions": state.get("clarification_questions", []),
+            "original_query": query,
+        }
+    )
+    if reply and str(reply).strip():
+        query += f"\nClarification: {str(reply).strip()}"
     return {
         "user_query": query,
         "needs_clarification": False,
@@ -61,27 +64,63 @@ def route_from_supervisor(state: ResearchState) -> list[Send] | str:
 
 
 def collect_evidence(state: ResearchState) -> dict:
-    """The reducers already combined parallel results. Include any nested citations."""
-    sources = []
-    for field in EVIDENCE_FIELDS:
-        for item in state.get(field, []):
-            if isinstance(item.get("source"), dict):
-                sources.append(item["source"])
-    return {"sources": sources, "completion_status": "verifying"}
+    """Join a parallel batch before the next supervisor decision."""
+    tasks = [dict(task) for task in state.get("research_plan", [])]
+    outcomes = {e["task_id"]: e for e in state.get("agent_execution_results", []) if "task_id" in e}
+    for task in tasks:
+        if task.get("status") == "running":
+            outcome = outcomes.get(task["task_id"], {})
+            status = outcome.get("status", "failed")
+            task["status"] = "completed" if status == "degraded" else status
+            if outcome.get("reason"):
+                task["reason"] = outcome["reason"]
+
+    if state.get("selected_agents") and any(t.get("status") == "pending" for t in tasks):
+        return {"research_plan": tasks, "current_route": "supervisor"}
+
+    count = sum(len(state.get(field, [])) for field in EVIDENCE_FIELDS)
+    if state.get("research_iteration") and count <= state.get("evidence_count", 0):
+        return {
+            "research_plan": tasks,
+            "current_route": "needs_more_research",
+            "stop_reason": "The follow-up found no new evidence.",
+        }
+
+    # Specialist nodes already return their sources through the shared reducer.
+    return {
+        "evidence_count": count,
+        "research_plan": tasks,
+        "current_route": "verify",
+        "completion_status": "verifying",
+    }
+
+
+def after_batch(
+    state: ResearchState,
+) -> Literal["supervisor", "verification_agent", "report_agent"]:
+    if state.get("stop_reason") and state.get("research_iteration"):
+        return "report_agent"
+    if state["current_route"] == "supervisor":
+        return "supervisor"
+    return "verification_agent"
 
 
 def route_after_verification(state: ResearchState) -> Literal["critic_agent", "report_agent"]:
-    if state["research_iteration"] >= state["max_iterations"]:
+    """The verifier decides sufficiency. Here we only check whether another round can run."""
+    if state.get("stop_reason") or state["research_iteration"] >= state["max_iterations"]:
         return "report_agent"
-    if state.get("current_route") in {"sufficient", "complete", "report"}:
-        return "report_agent"
-    if (
-        state.get("current_route") == "needs_more_research"
-        or not state.get("verified_claims")
-        or state.get("unsupported_claims")
-        or state.get("contradictions")
-    ):
+    if state.get("current_route") == "needs_more_research":
         return "critic_agent"
+    return "report_agent"
+
+
+def after_review(state: ResearchState) -> Literal["supervisor", "report_agent"]:
+    if state.get("stop_reason") or not state.get("critic_feedback", {}).get(
+        "requires_additional_research", True
+    ):
+        return "report_agent"
+    if any(task.get("status") == "pending" for task in state.get("research_plan", [])):
+        return "supervisor"
     return "report_agent"
 
 
@@ -101,7 +140,7 @@ def failed_step(agent: str, state: ResearchState, exc: Exception) -> dict:
     elif agent == "verification":
         update.update(verified_claims=[], current_route="report")
     elif agent == "critic":
-        # A failing critic must still consume one attempt.
+        update["stop_reason"] = "The critic failed. Further searches were cancelled."
         update["research_iteration"] = int(state.get("research_iteration", 0)) + 1
     elif agent == "report":
         update.update(completion_status="failed", final_answer=message, report_artifacts={})
@@ -118,9 +157,18 @@ def safe_step(name, run):
                 raise TypeError("An agent must return a dictionary.")
             if name == "report" and not str(changes.get("final_answer") or "").strip():
                 raise ValueError("Empty report.")
-            return changes
         except Exception as exc:
-            return failed_step(name, state, exc)
+            changes = failed_step(name, state, exc)
+
+        if name in SPECIALISTS:
+            task = specialists.running_task(state, name)
+            events = changes.setdefault("agent_execution_results", [])
+            event = next((e for e in events if e["agent"] == name), None)
+            if event is None:
+                event = {"agent": name, "status": "completed"}
+                events.append(event)
+            event["task_id"] = task.get("task_id")
+        return changes
 
     return step
 
@@ -152,7 +200,7 @@ def build_workflow(*, checkpointer=None, handlers=None):
     graph.add_conditional_edges("query_understanding", route_after_query_understanding)
     graph.add_edge("clarification_gate", "query_understanding")
 
-    # 2. Plan once per round and collect all selected specialists' results.
+    # 2. Plan once and collect the results from each batch.
     graph.add_edge("research_planner", "supervisor")
     graph.add_conditional_edges(
         "supervisor", route_from_supervisor, [*SPECIALISTS.values(), "evidence_collector"]
@@ -161,8 +209,8 @@ def build_workflow(*, checkpointer=None, handlers=None):
         graph.add_edge(node, "evidence_collector")
 
     # 3. Verify the evidence, then refine the plan or finish.
-    graph.add_edge("evidence_collector", "verification_agent")
+    graph.add_conditional_edges("evidence_collector", after_batch)
     graph.add_conditional_edges("verification_agent", route_after_verification)
-    graph.add_edge("critic_agent", "research_planner")
+    graph.add_conditional_edges("critic_agent", after_review)
     graph.add_edge("report_agent", END)
     return graph.compile(checkpointer=checkpointer)

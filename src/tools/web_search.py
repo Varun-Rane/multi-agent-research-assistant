@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from datetime import UTC, datetime
@@ -131,7 +132,7 @@ def search_duckduckgo(
         raise
 
     results = []
-    for idx, item in enumerate(raw_results, start=1):
+    for item in raw_results:
         if not isinstance(item, dict):
             continue
         url = str(item.get("href") or item.get("url") or "").strip()
@@ -150,7 +151,7 @@ def search_duckduckgo(
 
         results.append(
             WebSearchResult(
-                source_id=f"web_{idx}_{abs(hash(url)) % 10000}",
+                source_id="web_" + hashlib.sha256(url.encode()).hexdigest()[:16],
                 title=title or url,
                 url=url,
                 snippet=snippet,

@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import re
 from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any
-
-logger = logging.getLogger(__name__)
 
 ALLOWED_DOCUMENT_EXTENSIONS = frozenset({".pdf", ".txt", ".md"})
 ALLOWED_DATA_EXTENSIONS = frozenset({".csv", ".xlsx", ".xls"})
@@ -26,11 +23,7 @@ def validate_uploaded_file(
     allowed_extensions: frozenset[str] = ALLOWED_UPLOAD_EXTENSIONS,
     max_size_mb: float | None = None,
 ) -> Path:
-    """Validate an uploaded document or dataset before processing.
-
-    Checks path existence, extension allowlist, non-empty size, maximum size cap,
-    and basic PDF header signature for ``.pdf`` files.
-    """
+    """Check upload type, size and PDF signature before reading the contents."""
     path = Path(file_path)
     if not path.is_file():
         raise DocumentValidationError(f"File does not exist: {path}")
@@ -65,22 +58,30 @@ def validate_uploaded_file(
     return path
 
 
-def _sanitize_latin1(text: str) -> str:
-    """Normalize common Unicode punctuation for core PDF Helvetica rendering."""
-    replacements = {
-        "\u2014": "--",
-        "\u2013": "-",
-        "\u2018": "'",
-        "\u2019": "'",
-        "\u201c": '"',
-        "\u201d": '"',
-        "\u2022": "*",
-        "\u2026": "...",
+_PDF_PUNCTUATION = str.maketrans(
+    {
+        "—": "--",
+        "–": "-",
+        "‘": "'",
+        "’": "'",
+        "“": '"',
+        "”": '"',
+        "•": "*",
+        "…": "...",
         "\u00a0": " ",
     }
-    for src_ch, dst_ch in replacements.items():
-        text = text.replace(src_ch, dst_ch)
-    return text.encode("latin-1", errors="replace").decode("latin-1")
+)
+
+
+def _report_lines(markdown: str):
+    """Read the same headings, bullets and paragraphs for Word and PDF."""
+    for line in markdown.splitlines():
+        line = line.rstrip()
+        marker, _, content = line.partition(" ")
+        if marker in {"#", "##", "###", "-", "*"} and content:
+            yield marker, content.strip()
+        else:
+            yield "", line
 
 
 def export_report_markdown(markdown_text: str, output_path: str | Path) -> Path:
@@ -88,7 +89,6 @@ def export_report_markdown(markdown_text: str, output_path: str | Path) -> Path:
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(markdown_text, encoding="utf-8")
-    logger.info("Exported Markdown report to %s", out)
     return out
 
 
@@ -100,23 +100,15 @@ def export_report_docx(markdown_text: str, output_path: str | Path) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
 
     doc = Document()
-    for raw_line in markdown_text.splitlines():
-        line = raw_line.rstrip()
-        if not line:
-            continue
-        if line.startswith("### "):
-            doc.add_heading(line[4:].strip(), level=3)
-        elif line.startswith("## "):
-            doc.add_heading(line[3:].strip(), level=2)
-        elif line.startswith("# "):
-            doc.add_heading(line[2:].strip(), level=1)
-        elif line.startswith(("- ", "* ")):
-            doc.add_paragraph(line[2:].strip(), style="List Bullet")
-        else:
-            doc.add_paragraph(line)
+    for marker, text in _report_lines(markdown_text):
+        if marker.startswith("#"):
+            doc.add_heading(text, level=len(marker))
+        elif marker in {"-", "*"}:
+            doc.add_paragraph(text, style="List Bullet")
+        elif text:
+            doc.add_paragraph(text)
 
     doc.save(str(out))
-    logger.info("Exported DOCX report to %s", out)
     return out
 
 
@@ -132,34 +124,23 @@ def export_report_pdf(markdown_text: str, output_path: str | Path) -> Path:
     pdf.add_page()
     pdf.set_margins(15, 15, 15)
 
-    usable_width = pdf.w - pdf.l_margin - pdf.r_margin
-    for raw_line in markdown_text.splitlines():
-        line = _sanitize_latin1(raw_line.rstrip())
-        if not line:
+    # Each style gives the font size, line height and space after the line.
+    headings = {"#": (15, 8, 2), "##": (13, 7, 1), "###": (11, 6, 0)}
+    for marker, text in _report_lines(markdown_text):
+        if not text:
             pdf.ln(3)
             continue
-
+        if marker in {"-", "*"}:
+            text = f"* {text}"
+        text = text.translate(_PDF_PUNCTUATION).encode("latin-1", "replace").decode("latin-1")
+        size, height, gap = headings.get(marker, (10, 5.5, 0))
+        pdf.set_font("Helvetica", "B" if marker in headings else "", size)
         pdf.set_x(pdf.l_margin)
-        if line.startswith("# "):
-            pdf.set_font("Helvetica", "B", 15)
-            pdf.multi_cell(usable_width, 8, line[2:].strip())
-            pdf.ln(2)
-        elif line.startswith("## "):
-            pdf.set_font("Helvetica", "B", 13)
-            pdf.multi_cell(usable_width, 7, line[3:].strip())
-            pdf.ln(1)
-        elif line.startswith("### "):
-            pdf.set_font("Helvetica", "B", 11)
-            pdf.multi_cell(usable_width, 6, line[4:].strip())
-        elif line.startswith(("- ", "* ")):
-            pdf.set_font("Helvetica", "", 10)
-            pdf.multi_cell(usable_width, 5.5, f"* {line[2:].strip()}")
-        else:
-            pdf.set_font("Helvetica", "", 10)
-            pdf.multi_cell(usable_width, 5.5, line)
+        pdf.multi_cell(pdf.epw, height, text)
+        if gap:
+            pdf.ln(gap)
 
     pdf.output(str(out))
-    logger.info("Exported PDF report to %s", out)
     return out
 
 
@@ -201,7 +182,6 @@ def save_uploaded_bytes(
         "file_name": validated.name,
         "file_path": str(validated),
         "file_type": validated.suffix.lower().lstrip("."),
-        "size_kb": round(validated.stat().st_size / 1024, 1),
     }
 
 

@@ -10,11 +10,16 @@ from src.tools.python_executor import profile_tabular_dataset
 from src.tools.web_search import search_duckduckgo
 
 
-def task_query(state: ResearchState, agent: str) -> str:
+def running_task(state: ResearchState, agent: str) -> dict:
+    """The supervisor runs at most one task per specialist in each batch."""
     for task in state.get("research_plan", []):
-        if task.get("agent") == agent and task.get("description"):
-            return task["description"]
-    return state["user_query"]
+        if task.get("agent") == agent and task.get("status") == "running":
+            return task
+    return {}
+
+
+def task_query(state: ResearchState, agent: str) -> str:
+    return running_task(state, agent).get("description") or state["user_query"]
 
 
 def uploaded_paths(state: ResearchState, extensions: frozenset[str]) -> list[Path]:
@@ -81,7 +86,15 @@ def search_web(state: ResearchState, *, min_credibility=0.35) -> dict:
             continue
         source = result.model_dump(exclude={"content", "snippet", "credibility_reasons"})
         sources.append({**source, "type": "web"})
-        evidence.append({**source, "agent": "web", "content": result.content or result.snippet})
+        # Keep display metadata in sources. Evidence only needs the passage and its identity.
+        evidence.append(
+            {
+                "agent": "web",
+                "source_id": result.source_id,
+                "url": result.url,
+                "content": result.content or result.snippet,
+            }
+        )
 
     return {
         "web_evidence": evidence,
@@ -110,7 +123,8 @@ def search_papers(state: ResearchState) -> dict:
     }
     if warnings:
         event.update(
-            status="degraded" if papers else "failed", reason="Academic search was incomplete."
+            status="degraded" if papers else "failed",
+            reason="Academic search was incomplete. " + " ".join(warnings),
         )
     elif not papers:
         event["reason"] = "No papers found."
@@ -120,11 +134,33 @@ def search_papers(state: ResearchState) -> dict:
     for paper in papers:
         source = paper.model_dump(exclude={"abstract", "pdf_url", "citation_count", "provider"})
         sources.append({**source, "type": "academic"})
-        evidence.append({**source, "agent": "academic", "abstract": paper.abstract})
+        evidence.append(
+            {
+                "agent": "academic",
+                "source_id": paper.source_id,
+                "url": paper.url,
+                "year": paper.year,
+                "abstract": paper.abstract,
+            }
+        )
     return {"academic_evidence": evidence, "sources": sources, "agent_execution_results": [event]}
 
 
 def analyze_data(state: ResearchState) -> dict:
+    # A refinement keeps the same files. A new question clears previous profiles.
+    if state.get("data_analysis_results") and any(
+        e.get("agent") == "data_analysis" and e.get("status") == "completed"
+        for e in state.get("agent_execution_results", [])
+    ):
+        return {
+            "agent_execution_results": [
+                {
+                    "agent": "data_analysis",
+                    "status": "completed",
+                    "reason": "Reused the dataset statistics from this question.",
+                }
+            ]
+        }
     paths = uploaded_paths(state, ALLOWED_DATA_EXTENSIONS)
     profiles = []
     sources = []
