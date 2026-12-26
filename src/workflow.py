@@ -1,6 +1,7 @@
 """Read build_workflow first. Each agent reads the state and returns only its changes."""
 
 import logging
+from time import perf_counter
 from typing import Any, Literal
 
 from langgraph.graph import END, START, StateGraph
@@ -79,7 +80,16 @@ def collect_evidence(state: ResearchState) -> dict:
         return {"research_plan": tasks, "current_route": "supervisor"}
 
     count = sum(len(state.get(field, [])) for field in EVIDENCE_FIELDS)
-    if state.get("research_iteration") and count <= state.get("evidence_count", 0):
+    # A failed first article follow-up can still leave a distinct query within budget.
+    article_retry = (
+        state.get("structured_query", {}).get("article_topic")
+        and state.get("research_iteration") == 1
+    )
+    if (
+        state.get("research_iteration")
+        and count <= state.get("evidence_count", 0)
+        and not article_retry
+    ):
         return {
             "research_plan": tasks,
             "current_route": "needs_more_research",
@@ -151,6 +161,7 @@ def safe_step(name, run):
     """Give every agent the same failure handling, including optional test replacements."""
 
     def step(state: ResearchState) -> dict:
+        started = perf_counter()
         try:
             changes = run(state)
             if not isinstance(changes, dict):
@@ -160,6 +171,8 @@ def safe_step(name, run):
         except Exception as exc:
             changes = failed_step(name, state, exc)
 
+        for event in changes.get("agent_execution_results", []):
+            event["elapsed_ms"] = round((perf_counter() - started) * 1000, 1)
         if name in SPECIALISTS:
             task = specialists.running_task(state, name)
             events = changes.setdefault("agent_execution_results", [])

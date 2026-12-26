@@ -5,8 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
+from hashlib import sha256
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -15,11 +18,18 @@ import numpy as np
 import pymupdf
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
+from src.metrics import keyword_coverage, search_terms
 from src.tools.document_tools import (
     ALLOWED_DOCUMENT_EXTENSIONS,
     DocumentValidationError,
+    asks_for_methods,
+    document_comparison,
+    document_target,
+    method_passages,
+    method_score,
     validate_uploaded_file,
 )
+from src.tools.paper_sections import detail_score, paper_passages
 
 
 @dataclass
@@ -103,7 +113,7 @@ def chunk_pages(
 
 @lru_cache(maxsize=1)
 def _load_model(name: str, device: str):
-    """Reuse just the embedding model across questions. Each search has its own index."""
+    """Keep one embedding model resident on small machines."""
     from sentence_transformers import SentenceTransformer
 
     return SentenceTransformer(name, device=device)
@@ -261,16 +271,57 @@ class DocumentRetriever:
         *,
         top_k: int = 5,
         min_score: float = 0.0,
+        criterion: str = "",
     ) -> list[dict[str, Any]]:
         """Retrieve relevant document chunks with filename and page references."""
-        if self.store.size == 0 or not query.strip():
+        if self.store.size == 0 or not query.strip() or top_k <= 0:
             return []
 
-        matches = self.store.search(query, top_k=top_k)
-        results: list[dict[str, Any]] = []
-        for chunk, score in matches:
-            if score < min_score:
+        target = document_target(query)
+        # Exact identifiers can be buried under close vector matches on other pages.
+        compare = bool(criterion) or document_comparison(query)
+        methods = asks_for_methods(query)
+        pool = self.store.size if target or compare or methods else 4 * top_k
+        # Use word overlap to break close calls. Show the original FAISS score in the UI.
+        terms = search_terms(query)
+        matches = []
+        for chunk, score in self.store.search(query, top_k=pool):
+            if score < min_score or (target and not target.search(chunk.text)):
                 continue
+            if criterion:
+                lines = paper_passages(chunk.text, criterion)
+                if not lines:
+                    continue
+                bonus = 0.15 * keyword_coverage(terms, " ".join(lines)) + 0.16 * detail_score(
+                    lines[0], criterion
+                )
+            elif methods:
+                # A paper can describe its procedure without saying "methodology".
+                lines = method_passages(chunk.text)
+                if not lines:
+                    continue
+                bonus = 0.2 * method_score(lines[0]) + 0.03 * min(3, len(lines))
+            else:
+                bonus = 0.2 * keyword_coverage(terms, chunk.text)
+            matches.append((score + bonus, chunk, score))
+
+        # Collapse repeated text within a file, but keep independent files as separate sources.
+        seen = set()
+        groups = defaultdict(list)
+        for _, chunk, score in sorted(matches, key=lambda hit: hit[0], reverse=True):
+            path = chunk.metadata.get("file_path") or chunk.metadata.get("file_name")
+            key = (path, " ".join(chunk.text.split()))
+            if key in seen:
+                continue
+            seen.add(key)
+            groups[path if compare else None].append((chunk, score))
+
+        # Take each paper's best passage before taking a second from any paper.
+        ranked = (hit for row in zip_longest(*groups.values()) for hit in row if hit)
+        results: list[dict[str, Any]] = []
+        for chunk, score in ranked:
+            if len(results) == top_k:
+                break
             file_name = chunk.metadata.get("file_name", "unknown")
             page = chunk.metadata.get("page", 1)
             source_id = f"doc_{chunk.chunk_id}"
@@ -292,3 +343,33 @@ class DocumentRetriever:
                 }
             )
         return results
+
+
+def file_identity(path):
+    """Detect edits even when the file name and size did not change."""
+    digest = sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return path.resolve(), digest.hexdigest()
+
+
+@lru_cache(maxsize=1)
+def _build_index(files, model, device, factory):
+    retriever = DocumentRetriever(embedder=factory())
+    info = retriever.ingest_files([path for path, _ in files])
+    return retriever, info
+
+
+def document_index(paths):
+    """Only reuse an immutable search index for exactly the same set of uploads."""
+    files = tuple(file_identity(path) for path in paths)
+    retriever, info = _build_index(
+        files,
+        os.getenv("EMBEDDING_MODEL_NAME"),
+        os.getenv("EMBEDDING_DEVICE"),
+        SentenceTransformerEmbeddings,
+    )
+    if info["failed_files"]:
+        _build_index.cache_clear()
+    return retriever, info

@@ -1,0 +1,7 @@
+month,region,sales,units
+Jan,North,100,2
+Jan,South,200,4
+Feb,North,150,3
+Feb,South,250,5
+Mar,North,300,6
+Mar,South,,2

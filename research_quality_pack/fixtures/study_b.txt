@@ -1,0 +1,4 @@
+Synthetic benchmark document B (not a real publication).
+Section 1: Method. Hybrid retrieval was tested on the same 20 synthetic questions.
+Section 2: Results. 17 questions retrieved the correct passage in the top five (85%).
+Section 3: Limitations. No reranker; no latency measurement.

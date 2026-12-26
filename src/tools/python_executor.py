@@ -32,6 +32,33 @@ def profile_tabular_dataset(file_path: str | Path) -> dict[str, Any]:
     return profile_dataframe(load_tabular_dataset(file_path), Path(file_path))
 
 
+def time_series(df, numeric):
+    """Summarize recorded means only for ordered, recognizable time labels."""
+    for column in df:
+        key = str(column).lower()
+        if key not in {"month", "date", "year", "timestamp"}:
+            continue
+        labels = df[column].astype(str)
+        if key == "month":
+            dates = pd.to_datetime(labels.str[:3], format="%b", errors="coerce")
+        else:
+            dates = pd.to_datetime(
+                labels, format="%Y" if key == "year" else "ISO8601", errors="coerce", utc=True
+            )
+        if dates.isna().any() or not 2 <= dates.nunique() <= 120:
+            continue
+        data = numeric.drop(columns=column, errors="ignore").iloc[:, :6]
+        means = data.groupby(dates, sort=True).mean().round(4)
+        means.index = means.index.strftime(
+            "%b" if key == "month" else "%Y" if key == "year" else "%Y-%m-%d %H:%M:%S"
+        )
+        return [
+            {"period": t, **{str(k): float(v) for k, v in row.dropna().items()}}
+            for t, row in means.iterrows()
+        ]
+    return []
+
+
 def profile_dataframe(df: pd.DataFrame, path: Path) -> dict:
     """Keep summary statistics in graph checkpoints. The data page previews the live table."""
 
@@ -46,18 +73,41 @@ def profile_dataframe(df: pd.DataFrame, path: Path) -> dict:
         numeric_summary[str(col)] = {
             "count": len(series),
             "mean": round(float(series.mean()), 4),
-            "std": round(float(series.std(ddof=1)), 4) if len(series) > 1 else 0.0,
             "min": round(float(series.min()), 4),
             "median": round(float(series.median()), 4),
             "max": round(float(series.max()), 4),
         }
+        q1, q3 = series.quantile([0.25, 0.75])
+        margin = 1.5 * (q3 - q1)
+        numeric_summary[str(col)].update(
+            total=round(float(series.sum()), 4),
+            q1=round(float(q1), 4),
+            q3=round(float(q3), 4),
+            outliers=int(((series < q1 - margin) | (series > q3 + margin)).sum()),
+        )
+        # A sample standard deviation needs at least two observations.
+        if len(series) > 1:
+            numeric_summary[str(col)]["std"] = round(float(series.std(ddof=1)), 4)
 
     top_correlations = []
+    numeric = numeric.iloc[:, :100]
     if len(numeric.columns) >= 2:
         corr = numeric.corr()
         top_correlations = nlargest(5, correlation_pairs(corr), key=lambda p: abs(p["pearson_r"]))
 
+    labels = [c for c in df if str(c).lower() in {"date", "region", "month", "year"}]
+    missing_rows = {}
+    if labels:
+        for col in df.columns[df.isna().any()][:10]:
+            rows = df.loc[df[col].isna(), labels].head(3)
+            missing_rows[str(col)] = [
+                ", ".join(str(v)[:40] for v in row)
+                for row in rows.itertuples(index=False, name=None)
+            ]
     return {
+        "duplicates": int(df.duplicated().sum()),
+        "time_series": time_series(df, numeric),
+        "missing_rows": missing_rows,
         "file_name": path.name,
         "row_count": int(df.shape[0]),
         "column_count": int(df.shape[1]),

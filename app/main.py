@@ -129,7 +129,7 @@ def render_sidebar(pages):
             with st.popover("Thread", icon=":material/tag:", type="tertiary"):
                 st.text_input("Thread ID", key="thread_id", on_change=_use_thread_id)
                 st.caption("Open a saved chat by its ID.")
-            settings = LLMSettings()
+            settings = st.session_state.get("model_settings") or LLMSettings()
             if all(
                 _is_placeholder_secret(token)
                 for token in (settings.groq_api_key, settings.huggingfacehub_api_token)
@@ -141,7 +141,7 @@ def main() -> None:
     """Create the six pages, then run only the one the user selected."""
     load_dotenv()
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
-    if "thread_id" not in st.session_state:
+    if st.session_state.pop("reset_active", False) or "thread_id" not in st.session_state:
         _start_new_thread()
     pages = {
         label: st.Page(

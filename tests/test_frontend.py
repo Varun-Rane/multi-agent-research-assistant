@@ -9,7 +9,7 @@ from streamlit.testing.v1 import AppTest
 
 from app.assistant import RESEARCH_MODES
 from app.main import SECTIONS
-from app.results import format_agent_status_rows
+from app.results import format_agent_status_rows, reader_citations
 from src.agents.planning import supervise
 from src.tools.document_tools import export_report_files, sanitize_filename, save_uploaded_bytes
 
@@ -348,3 +348,113 @@ def test_history_search_opens_matching_thread():
     assert len(at.button) == 1
     at.button(key="open_two").click().run()
     assert not at.exception and at.session_state["open_chat_id"] == "two"
+
+
+def test_filtered_dataset_scope_and_missing_value_are_visible(tmp_path, monkeypatch):
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    at = AppTest.from_file("../app/main.py", default_timeout=30).run()
+    at.selectbox(key="research_mode").select("Files only").run()
+    csv = b"model,latency\nAlpha,10\nAlpha,20\nBeta,60\n"
+    at.file_uploader[0].upload("bench.csv", csv, "text/csv").run()
+    at.chat_input(key="research_question").set_value("Mean latency for model Alpha").run()
+    assert not at.exception
+    assert [m.value for m in at.metric] == ["15.0"]
+    assert any("model = Alpha" in c.value and "2 of 3 rows" in c.value for c in at.caption)
+    at.session_state["result_view"] = "Report"
+    at.run()
+    assert any("model = Alpha" in m.value and "2 of 3" in m.value for m in at.markdown)
+    at.chat_input(key="research_question").set_value("Mean latency for model Gamma").run()
+    assert not at.exception and not at.metric
+    assert any("No rows match" in w.value for w in at.warning)
+
+
+def test_answer_shows_unit_comparison_with_source_titles():
+    def render():
+        from app.results import show_results
+
+        show_results(
+            {
+                "verified_claims": [
+                    {"claim": "Mean latency was 20 ms.", "source_ids": ["left"]},
+                    {"claim": "Mean latency was 0.02 s.", "source_ids": ["right"]},
+                ],
+                "sources": [
+                    {"source_id": "left", "title": "First report"},
+                    {"source_id": "right", "title": "Second report"},
+                ],
+                "comparison_notes": ["Both report the same value. 20 ms [left] vs 0.02 s [right]."],
+            }
+        )
+
+    at = AppTest.from_function(render, default_timeout=15).run()
+    assert not at.exception
+    assert "20 ms (First report)" in at.info[0].value
+    assert "0.02 s (Second report)" in at.info[0].value
+
+
+def test_empty_article_has_retry_and_no_export():
+    def render():
+        from app.results import show_results
+
+        show_results(
+            {
+                "user_query": "Write a blog about test railways",
+                "structured_query": {"article_topic": "Test railways"},
+                "completion_status": "degraded",
+                "final_answer": "# Test railways\n\nNo article was generated.",
+            }
+        )
+
+    at = AppTest.from_function(render, default_timeout=15).run()
+    assert not at.exception and at.button(key="retry_failed_run")
+    assert not at.get("download_button")
+    assert "no usable passages" in at.warning[0].value
+
+
+def test_saved_comparisons_show_each_page_once_and_keep_citation_order():
+    left = "doc_baseline:p1:c1"
+    right = "doc_median:p1:c1"
+    saved = (
+        f"Median latency was 25 ms. [{right}] Mean latency was 20 ms. [{left}]\n"
+        "## References\n"
+        f"- **[{left}]** baseline.txt (p. 1) · Page 1\n"
+        f"- **[{right}]** median.txt (p. 1) · Page 1"
+    )
+    view = reader_citations(saved)
+    assert "25 ms. [2]" in view and "20 ms. [1]" in view
+    assert "**[1]** baseline.txt (p. 1)" in view and "**[2]** median.txt (p. 1)" in view
+    assert "doc_" not in view and "· Page" not in view
+    assert (
+        reader_citations("The value [unknown] has no reference.")
+        == "The value [unknown] has no reference."
+    )
+
+
+def test_partial_timeline_shows_the_coverage_gap_once():
+    def render():
+        import streamlit as st
+
+        from app.results import show_results
+
+        st.session_state["result_view"] = "Report"
+        gap = "Current status remains unconfirmed."
+        show_results(
+            {
+                "user_query": "Write a timeline about the railway",
+                "structured_query": {"article_topic": "Railway", "timeline": True},
+                "completion_status": "degraded",
+                "verified_claims": [
+                    {"claim": "The railway opened in 1920.", "source_ids": ["doc"]}
+                ],
+                "verification_gap": gap,
+                "final_answer": "# Railway\n\nThe railway opened in 1920. [doc]\n\n"
+                f"## Coverage\n\n{gap}\n\n"
+                "## References\n- **[doc]** Railway archive",
+            }
+        )
+
+    at = AppTest.from_function(render, default_timeout=15).run()
+    assert not at.exception
+    assert "Current status remains unconfirmed." in at.warning[0].value
+    body = " ".join(m.value for m in at.markdown)
+    assert "1920" in body and "References" in body and "Current status" not in body

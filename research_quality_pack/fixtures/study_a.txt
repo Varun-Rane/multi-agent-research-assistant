@@ -1,0 +1,4 @@
+Synthetic benchmark document A (not a real publication).
+Section 1: Method. Dense retrieval was tested on 20 synthetic questions.
+Section 2: Results. 14 questions retrieved the correct passage in the top five (70%).
+Section 3: Limitations. Small sample; no latency measurement.

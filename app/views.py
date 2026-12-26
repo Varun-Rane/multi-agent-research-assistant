@@ -4,14 +4,23 @@ from __future__ import annotations
 
 import os
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
+from app.results import _export_menu, _sources, reader_citations, trend_chart
 from src.llm import LLMSettings, _is_placeholder_secret
-from src.memory import get_sqlite_checkpointer, list_thread_history
+from src.memory import (
+    delete_chats,
+    delete_report,
+    get_sqlite_checkpointer,
+    list_reports,
+    list_thread_history,
+    open_report,
+    rename_chat,
+)
 from src.tools.academic_search import search_academic
 from src.tools.document_tools import (
     ALLOWED_DATA_EXTENSIONS,
@@ -46,7 +55,7 @@ def render_document_intelligence() -> None:
                 meta = save_uploaded_bytes(f.name, f.getvalue())
                 paths.append(Path(meta["file_path"]))
             except Exception as exc:
-                st.error(f"Validation failed for '{f.name}': {exc}")
+                st.error(f"Validation failed for '{f.name}' ({type(exc).__name__})")
 
         if paths:
             with st.spinner("Indexing documents…"):
@@ -105,6 +114,24 @@ def render_academic_research() -> None:
     papers = st.session_state.get("academic_papers_cache") or []
     if papers:
         st.success(f"Found {len(papers)} deduplicated paper(s).")
+        match = st.text_input("Filter papers by title, author, venue or year").casefold()
+        papers = [
+            p for p in papers if match in f"{p.title} {p.authors} {p.venue} {p.year}".casefold()
+        ]
+        if len(papers) > 1:
+            st.dataframe(
+                [
+                    {
+                        "Title": p.title,
+                        "Year": p.year,
+                        "Venue": p.venue,
+                        "Citations": p.citation_count,
+                    }
+                    for p in papers
+                ],
+                hide_index=True,
+                alt="Comparison of paper metadata",
+            )
         for paper in papers:
             authors = ", ".join(paper.authors[:5]) or "Unknown authors"
             with st.expander(f"[{paper.provider}] {paper.title} ({paper.year or 'n.d.'})"):
@@ -127,6 +154,8 @@ def show_dataset(df, profile):
     c2.metric("Columns", profile["column_count"])
     c3.metric("Missing cells", sum(profile["missing_values"].values()))
 
+    st.caption(f"Exact duplicate rows · {profile.get('duplicates', 0)}")
+    trend_chart(profile)
     st.subheader("First 20 rows")
     st.dataframe(df.head(20), alt="First 20 rows of the uploaded dataset")
 
@@ -137,6 +166,12 @@ def show_dataset(df, profile):
             alt="Descriptive statistics by numeric column",
         )
 
+        column = st.selectbox("Distribution", list(profile["numeric_summary"]))
+        values = df[column].dropna()
+        if not values.empty:
+            bins = pd.cut(values, bins=min(12, values.nunique())).value_counts(sort=False)
+            bins.index = bins.index.astype(str)
+            st.bar_chart(bins, sort=False, alt=f"Distribution of recorded values for {column}")
     if profile["top_correlations"]:
         st.subheader("Strongest correlations")
         st.dataframe(profile["top_correlations"], alt="Strongest numeric correlations")
@@ -166,7 +201,7 @@ def render_data_analysis() -> None:
         try:
             df, profile = read_dataset(uploaded.name, uploaded.getvalue())
         except Exception as exc:
-            st.error(f"Dataset processing error: {exc}")
+            st.error(f"Dataset processing error ({type(exc).__name__})")
             return
 
         show_dataset(df, profile)
@@ -190,7 +225,63 @@ def render_data_analysis() -> None:
             except RestrictedExecutionError as exc:
                 st.error(f"Blocked by security policy: {exc}")
             except Exception as exc:
-                st.error(f"Execution failed: {exc}")
+                st.error(f"Calculation failed ({type(exc).__name__})")
+
+
+def saved_reports(chats):
+    st.caption(
+        "Each completed report with evidence is a separate version. Open a version to export it."
+    )
+    saver = get_sqlite_checkpointer()
+    with closing(saver.conn):
+        reports = list_reports(saver, chats)
+        search = st.text_input("Search reports", icon=":material/search:").strip().casefold()
+        names = {chat["thread_id"]: chat["title"] for chat in chats}
+        versions = {
+            key: f"{datetime.fromisoformat(created).astimezone():%d %b %Y · %H:%M:%S} · {question}"
+            for key, thread, question, created in reports
+            if search in f"{question} {names.get(thread, '')}".casefold()
+        }
+        if not versions:
+            st.info("No saved reports match this view.")
+            return
+        version = st.selectbox("Report version", list(versions), format_func=versions.get)
+        state = open_report(saver, version)
+        if not state:
+            st.warning("This report is no longer available.")
+            return
+        owner_thread = next((t for k, t, _, _ in reports if k == version), None)
+        with st.container(horizontal=True):
+            _export_menu(state["final_answer"])
+            if owner_thread and st.button(
+                "Open chat", icon=":material/forum:", key=f"open_report_chat_{version}"
+            ):
+                st.session_state.open_chat_id = owner_thread
+                st.rerun()
+            with st.popover("Delete version", icon=":material/delete:"):
+                st.write("Remove this version from Saved reports? The original chat will remain.")
+                if st.button("Remove from library", key=f"remove_{version}"):
+                    delete_report(saver, version)
+                    st.rerun()
+        st.markdown(reader_citations(state["final_answer"]))
+        _sources(state)
+
+
+def confirm_deletion(ids):
+    label = "Delete all chats" if len(ids) > 1 else "Delete chat"
+    st.caption(
+        "This permanently deletes the selected conversations and their report versions. "
+        "Files already saved on disk are retained."
+    )
+    key = "_".join(ids)
+    confirmed = st.checkbox("I understand this cannot be undone", key="confirm_" + key)
+    if st.button(label, key="delete_" + key, disabled=not confirmed) and confirmed:
+        saver = get_sqlite_checkpointer()
+        with closing(saver.conn):
+            delete_chats(saver, ids)
+        st.session_state.reset_active = st.session_state.get("thread_id") in ids
+        st.session_state.pop("titles", None)
+        st.rerun()
 
 
 def render_research_history() -> None:
@@ -200,46 +291,94 @@ def render_research_history() -> None:
     if not chats:
         st.info("Ask a question in Assistant to start your first chat.")
         return
+    view = st.segmented_control(
+        "View",
+        ["Chats", "Saved reports"],
+        default="Chats",
+        selection_mode="single",
+        key="library_view",
+    )
+    if view == "Saved reports":
+        saved_reports(chats)
+        return
     query = (
         st.text_input(
             "Search chats",
-            placeholder="Search by latest question or thread ID",
+            placeholder="Search by title or latest question",
             icon=":material/search:",
         )
         .strip()
         .casefold()
     )
     matches = [
-        c for c in chats if query in c["title"].casefold() or query in c["thread_id"].casefold()
+        c
+        for c in chats
+        if query in c["title"].casefold() or query in c.get("question", "").casefold()
     ]
     if not matches:
         st.caption("No chats match your search.")
+    today = datetime.now().astimezone().date()
+    groups: dict[str, list[dict]] = {}
     for chat in matches:
-        thread = chat["thread_id"]
-        timestamp = datetime.fromisoformat(chat["updated"]).astimezone()
-        with st.container(border=True, gap="xsmall"):
-            if st.button(
-                chat["title"][:160], key=f"open_{thread}", icon=":material/forum:", type="tertiary"
-            ):
-                st.session_state.open_chat_id = thread
-                st.rerun()
-            status = chat["status"].replace("_", " ").capitalize()
-            st.caption(f"{timestamp:%d %b %Y · %H:%M}  ·  {status}")
-            with st.expander("Research steps", key=f"steps_{thread}", on_change="rerun") as steps:
-                if steps.open:
-                    saver = get_sqlite_checkpointer()
-                    with closing(saver.conn):
-                        snapshots = list_thread_history(saver, thread)
-                    st.dataframe(snapshots, alt="Recent research steps in the selected chat")
+        day = datetime.fromisoformat(chat["updated"]).astimezone().date()
+        if day == today:
+            bucket = "Today"
+        elif day == today - timedelta(days=1):
+            bucket = "Yesterday"
+        elif day >= today - timedelta(days=7):
+            bucket = "Last 7 days"
+        else:
+            bucket = "Older"
+        groups.setdefault(bucket, []).append(chat)
+    for bucket, bucket_chats in groups.items():
+        st.subheader(bucket, anchor=False)
+        for chat in bucket_chats:
+            thread = chat["thread_id"]
+            timestamp = datetime.fromisoformat(chat["updated"]).astimezone()
+            with st.container(border=True, gap="xsmall"):
+                if st.button(
+                    chat["title"][:160],
+                    key=f"open_{thread}",
+                    icon=":material/forum:",
+                    type="tertiary",
+                ):
+                    st.session_state.open_chat_id = thread
+                    st.rerun()
+                status = chat["status"].replace("_", " ").capitalize()
+                st.caption(f"{timestamp:%d %b %Y · %H:%M}  ·  {status}")
+                with st.expander("Manage chat", key=f"manage_{thread}", on_change="rerun") as panel:
+                    if panel.open:
+                        title = st.text_input(
+                            "Chat name", chat["title"][:120], max_chars=120, key=f"title_{thread}"
+                        )
+                        if st.button("Rename", key=f"rename_{thread}", disabled=not title.strip()):
+                            saver = get_sqlite_checkpointer()
+                            with closing(saver.conn):
+                                rename_chat(saver, thread, title)
+                            st.rerun()
+                        confirm_deletion([thread])
+                with st.expander(
+                    "Research steps", key=f"steps_{thread}", on_change="rerun"
+                ) as steps:
+                    if steps.open:
+                        saver = get_sqlite_checkpointer()
+                        with closing(saver.conn):
+                            snapshots = list_thread_history(saver, thread)
+                        st.dataframe(snapshots, alt="Recent research steps in the selected chat")
+
+    if len(chats) > 1:
+        with st.expander("Delete all chats", on_change="rerun") as danger:
+            if danger.open:
+                confirm_deletion([c["thread_id"] for c in chats])
 
 
 def render_settings() -> None:
     """Show the model configuration for this server."""
     st.title("Settings", anchor=False)
     st.caption(
-        "These settings affect the running server. Save persistent keys in your local `.env`."
+        "Changes apply to this browser session. Leave a key blank to keep its current value."
     )
-    settings = LLMSettings()
+    settings = st.session_state.get("model_settings") or LLMSettings()
     st.subheader("Model connections", anchor=False)
     for label, token, model in (
         ("Groq", settings.groq_api_key, settings.groq_model_primary),
@@ -265,9 +404,9 @@ def render_settings() -> None:
         hf_key = st.text_input("Hugging Face token", type="password")
         submitted = st.form_submit_button("Apply settings", icon=":material/check:")
         if submitted:
-            os.environ["LLM_PROVIDER"] = provider
-            if groq_key.strip():
-                os.environ["GROQ_API_KEY"] = groq_key.strip()
-            if hf_key.strip():
-                os.environ["HUGGINGFACEHUB_API_TOKEN"] = hf_key.strip()
+            st.session_state.model_settings = LLMSettings(
+                LLM_PROVIDER=provider,
+                GROQ_API_KEY=groq_key.strip() or settings.groq_api_key,
+                HUGGINGFACEHUB_API_TOKEN=hf_key.strip() or settings.huggingfacehub_api_token,
+            )
             st.rerun()

@@ -16,6 +16,17 @@ from src.state import ResearchState
 _CITATION_PATTERN = re.compile(r"\[([A-Za-z0-9_.:-]+)\]")
 
 
+def search_terms(text: str) -> set[str]:
+    """Keep identifiers such as 7B and AI when ranking sources."""
+    words = set(re.findall(r"[^\W_]+", text.casefold()))
+    return words - {"a", "an", "and", "for", "in", "is", "of", "on", "the", "to", "was", "what"}
+
+
+def keyword_coverage(terms: set[str], text: str) -> float:
+    """Fraction of distinct query words present in a search result."""
+    return len(terms & search_terms(text)) / len(terms) if terms else 0.0
+
+
 def extract_inline_citations(report_text: str) -> list[str]:
     """Extract ordered unique citation IDs formatted like ``[source_id]``."""
     return list(dict.fromkeys(_CITATION_PATTERN.findall(report_text or "")))

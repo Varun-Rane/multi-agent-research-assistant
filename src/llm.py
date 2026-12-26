@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
+from time import sleep
 from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -49,6 +53,23 @@ class LLMSettings(BaseSettings):
     hf_model_id: str = Field(default="Qwen/Qwen2.5-7B-Instruct", alias="HF_MODEL_ID")
 
 
+_session = ContextVar("research_session_settings", default=None)
+
+
+def current_settings():
+    return _session.get() or LLMSettings()
+
+
+@contextmanager
+def session_settings(settings):
+    """LangGraph propagates the calling context to workers. Never checkpoint secrets."""
+    token = _session.set(settings)
+    try:
+        yield
+    finally:
+        _session.reset(token)
+
+
 def _is_placeholder_secret(secret: SecretStr | None) -> bool:
     """Return True if a secret is missing, blank, or an unedited template value."""
     if secret is None:
@@ -68,7 +89,7 @@ def get_llm(
     settings: LLMSettings | None = None,
 ) -> BaseChatModel:
     """Create a chat model only when the selected provider has a key."""
-    cfg = settings or LLMSettings()
+    cfg = settings or current_settings()
     provider = provider or cfg.llm_provider
     if temperature is None:
         temperature = cfg.llm_temperature
@@ -86,7 +107,7 @@ def get_llm(
             temperature=temperature,
             max_tokens=max_tokens,
             timeout=cfg.request_timeout_seconds,
-            max_retries=2,
+            max_retries=0,
         )
 
     if provider != "huggingface":
@@ -130,9 +151,62 @@ def ask_model(model, prompt, inputs, schema=None, provider=None):
     return text.strip()
 
 
+def _invoke_json_mode(model, prompt, inputs, schema):
+    """Run Groq JSON mode with explicit schema instructions and local Pydantic validation."""
+    messages = prompt.invoke(inputs).to_messages()
+    messages.append(
+        (
+            "human",
+            "Return only JSON matching this schema. "
+            + json.dumps(schema.model_json_schema(), ensure_ascii=False),
+        )
+    )
+    runner = model.with_structured_output(schema, method="json_mode")
+    return schema.model_validate(runner.invoke(messages))
+
+
+def provider_request(model, prompt, inputs, schema, provider):
+    """Retry one short rate limit or switch a rejected Groq tool schema to plain JSON."""
+    if provider == "groq" and schema and schema.__name__ == "Article":
+        return _invoke_json_mode(model, prompt, inputs, schema), ""
+    try:
+        return ask_model(model, prompt, inputs, schema, provider), ""
+    except Exception as exc:
+        status = getattr(exc, "status_code", None)
+        if status == 429:
+            headers = getattr(getattr(exc, "response", None), "headers", {})
+            try:
+                wait = float(headers.get("retry-after", 1))
+            except (TypeError, ValueError):
+                raise
+            if not 0 <= wait <= 5:
+                raise
+            sleep(max(0.5, wait))
+            return ask_model(model, prompt, inputs, schema, provider), "HTTP 429, retried once"
+        body = getattr(exc, "body", None) or {}
+        err_body = body.get("error", {}) if isinstance(body, dict) else {}
+        code = getattr(exc, "code", None)
+        param = getattr(exc, "param", None)
+        if isinstance(body, dict):
+            code = code or body.get("code") or err_body.get("code")
+            param = param or body.get("param") or err_body.get("param")
+        if not (
+            status == 400
+            and schema
+            and provider == "groq"
+            and (
+                code in {"tool_use_failed", "invalid_json_schema", "json_validate_failed"}
+                or param in {"tools", "response_format", "tool_choice"}
+            )
+        ):
+            raise
+        result = _invoke_json_mode(model, prompt, inputs, schema)
+        return result, "HTTP 400, switched to JSON mode"
+
+
 def ask_with_fallback(prompt, inputs, tier: ModelTier, temperature: float, schema=None):
     """Only create the next model if the previous attempt fails."""
-    settings = LLMSettings()
+    settings = current_settings()
     choices: list[tuple[ProviderName, ModelTier]] = [(settings.llm_provider, tier)]
     if settings.llm_provider == "groq":
         if tier == "primary":
@@ -142,22 +216,36 @@ def ask_with_fallback(prompt, inputs, tier: ModelTier, temperature: float, schem
         choices.append(("groq", tier))
 
     missing_model = False
+    blocked = set()
+    failures = []
     for index, (provider, model_tier) in enumerate(choices):
+        if provider in blocked:
+            continue
         try:
             model = get_llm(
                 provider=provider, tier=model_tier, temperature=temperature, settings=settings
             )
-            answer = ask_model(model, prompt, inputs, schema, provider)
-            alternate = f"{provider} ({model_tier})" if index else None
+            answer, notice = provider_request(model, prompt, inputs, schema, provider)
+            alternate = f"{provider} ({model_tier})" if index or notice else None
+            if notice:
+                alternate += " · " + notice
+            if failures:
+                alternate += " after " + ", ".join(failures)
             return answer, alternate
         except Exception as exc:
             # Never put credentials or request bodies from provider errors in the report.
             if provider == "groq" and getattr(exc, "code", None) == "model_not_found":
                 missing_model = True
+            status = getattr(exc, "status_code", None)
+            if status in {400, 429}:
+                failures.append(f"{provider} HTTP {status}")
+                blocked.add(provider)
             logger.debug("Skipping %s (%s)", provider, type(exc).__name__)
     if missing_model:
         raise ModelUnavailableError("Check GROQ_MODEL_PRIMARY and GROQ_MODEL_FAST in .env.")
-    raise LLMProviderError("No compatible LLM provider returned an answer.")
+    failure = LLMProviderError("No compatible LLM provider returned an answer.")
+    failure.diagnostics = ", ".join(failures)
+    raise failure
 
 
 def invoke_agent_llm(
@@ -185,6 +273,8 @@ def invoke_agent_llm(
         kind = type(exc).__name__
         logger.warning("%s LLM unavailable (%s). %s", agent, kind, fallback)
         reason = "LLM unavailable."
+        if isinstance(exc, LLMProviderError) and getattr(exc, "diagnostics", ""):
+            reason += " " + exc.diagnostics + "."
         if isinstance(exc, ModelUnavailableError):
             reason += " Check GROQ_MODEL_PRIMARY and GROQ_MODEL_FAST in .env."
         event.update(status="degraded", error_type=kind, reason=f"{reason} {fallback}")

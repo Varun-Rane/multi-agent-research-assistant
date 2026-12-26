@@ -102,10 +102,13 @@ class ResearchState(TypedDict, total=False):
     unsupported_claims: list[dict[str, Any]]
     contradictions: list[dict[str, Any]]
     critic_feedback: dict[str, Any]
+    comparison_notes: list[str]
     comparison_gap: str
     verification_gap: str
+    objective_status: list[dict[str, Any]]
 
     # Synthesis & Output
+    answer: str
     final_answer: str
     report_artifacts: dict[str, str]
 
@@ -155,8 +158,11 @@ def create_initial_state(
         unsupported_claims=[],
         contradictions=[],
         critic_feedback={},
+        comparison_notes=[],
         comparison_gap="",
         verification_gap="",
+        objective_status=[],
+        answer="",
         final_answer="",
         report_artifacts={},
         research_iteration=0,

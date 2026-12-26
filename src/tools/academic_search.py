@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import re
 
 import httpx
 from pydantic import BaseModel, Field
+
+from src.metrics import keyword_coverage, search_terms
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +33,16 @@ class AcademicPaper(BaseModel):
     provider: str = "arxiv"
 
 
+def paper_key(title: str) -> str:
+    """Ignore common punctuation variants while keeping C, C# and C++ distinct."""
+    return " ".join(re.findall(r"[\w+#]+", title.casefold()))
+
+
+def fallback_id(title: str) -> str:
+    """Search position changes across queries, so never use it as a paper ID."""
+    return hashlib.sha256(paper_key(title).encode()).hexdigest()[:16]
+
+
 def search_arxiv(query: str, *, max_results=5) -> list[AcademicPaper]:
     import arxiv
 
@@ -44,13 +58,13 @@ def search_arxiv(query: str, *, max_results=5) -> list[AcademicPaper]:
     )
 
     papers: list[AcademicPaper] = []
-    for idx, result in enumerate(client.results(search), start=1):
+    for result in client.results(search):
         pub_date = result.published.date().isoformat() if result.published else ""
         year = result.published.year if result.published else None
         short_id = result.get_short_id()
         papers.append(
             AcademicPaper(
-                source_id=f"arxiv_{short_id or idx}",
+                source_id=f"arxiv_{short_id or fallback_id(result.title)}",
                 title=" ".join(result.title.split()),
                 authors=[a.name for a in result.authors],
                 published=pub_date,
@@ -88,15 +102,16 @@ def search_semantic_scholar(query: str, *, max_results=5) -> list[AcademicPaper]
         payload = resp.json()
 
     papers: list[AcademicPaper] = []
-    for idx, item in enumerate(payload.get("data", []), start=1):
-        paper_id = str(item.get("paperId") or idx)
+    for item in payload.get("data", []):
+        title = str(item.get("title") or "").strip()
+        paper_id = str(item.get("paperId") or fallback_id(title))
         authors = [
             str(a.get("name", "")).strip() for a in (item.get("authors") or []) if a.get("name")
         ]
         papers.append(
             AcademicPaper(
                 source_id=f"s2_{paper_id[:12]}",
-                title=str(item.get("title") or "").strip(),
+                title=title,
                 authors=authors,
                 published=str(item.get("publicationDate") or item.get("year") or ""),
                 year=item.get("year"),
@@ -112,24 +127,35 @@ def search_semantic_scholar(query: str, *, max_results=5) -> list[AcademicPaper]
 
 def search_academic(query: str, *, max_results=5) -> tuple[list[AcademicPaper], list[str]]:
     """Keep results from either provider if the other fails."""
-    papers: list[AcademicPaper] = []
-    seen_titles: set[str] = set()
+    by_title: dict[str, AcademicPaper] = {}
     warnings: list[str] = []
-
-    for provider in (search_arxiv, search_semantic_scholar):
+    providers = (("arXiv", search_arxiv), ("Semantic Scholar", search_semantic_scholar))
+    for name, provider in providers:
         try:
             batch = provider(query, max_results=max_results)
         except Exception as exc:
-            msg = f"{provider.__name__} failed ({type(exc).__name__})."
-            logger.warning(msg)
-            warnings.append(msg)
+            reason = type(exc).__name__
+            if isinstance(exc, httpx.HTTPStatusError):
+                code = exc.response.status_code
+                reason = "rate limited, HTTP 429" if code == 429 else f"HTTP {code}"
+            message = f"{name} search failed ({reason})."
+            logger.warning(message)
+            warnings.append(message)
             continue
 
         for paper in batch:
-            norm_title = " ".join(paper.title.lower().split())
-            if not norm_title or norm_title in seen_titles:
+            key = paper_key(paper.title)
+            if not key:
                 continue
-            seen_titles.add(norm_title)
-            papers.append(paper)
+            previous = by_title.get(key)
+            # Cite the provider that supplied the text. Never mix metadata from two records.
+            if previous is None or (not previous.abstract.strip() and paper.abstract.strip()):
+                by_title[key] = paper
 
+    terms = search_terms(query)
+    papers = sorted(
+        by_title.values(),
+        key=lambda paper: keyword_coverage(terms, f"{paper.title} {paper.abstract}"),
+        reverse=True,
+    )
     return papers[: max_results * 2], warnings

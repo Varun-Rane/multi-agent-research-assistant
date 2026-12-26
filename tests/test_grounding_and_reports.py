@@ -69,6 +69,78 @@ def test_supported_claim_only_retains_citations_that_support_it():
     assert result["current_route"] == "sufficient"
 
 
+@pytest.mark.parametrize(
+    ("selection", "accepted"),
+    [
+        ({"passage_number": 1}, True),
+        ({"passage_number": 0}, False),
+        ({"passage_number": 2}, False),
+        ({"passage_number": 1, "source_ids": ["two"]}, False),
+        ({"passage_number": 1, "claim": "Solar energy production was 99 MWh."}, False),
+        ({"passage_number": 1, "status": "partially_supported"}, False),
+    ],
+)
+def test_numbered_verification_uses_only_the_selected_original(selection, accepted):
+    model = _Assessment("", [])
+    model.claim = {"status": "verified", **selection}
+    claims = verify(_state(), llm=model)["verified_claims"]
+    if accepted:
+        assert [(c["claim"], c["source_ids"]) for c in claims] == [
+            ("Solar energy production was 10 MWh.", ["one"])
+        ]
+    else:
+        assert not claims
+
+
+def test_model_selects_passage_numbers_and_cannot_duplicate_a_finding():
+    from src.agents.verification import ClaimAssessment, VerificationSchema
+
+    fields = ClaimAssessment.model_json_schema()["properties"]
+    assert "passage_number" in fields
+    assert "claim" not in fields and "source_ids" not in fields
+    assessment = VerificationSchema(
+        claims=[
+            ClaimAssessment(passage_number=1, status="verified", rationale=reason)
+            for reason in ["Direct evidence", "Another reason"]
+        ]
+    )
+    model = _Assessment("", [])
+    model.with_structured_output = lambda schema: RunnableLambda(lambda _: assessment)
+    assert len(verify(_state(), llm=model)["verified_claims"]) == 1
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_comparison_report_checks_each_section_or_groups_original_quotes(monkeypatch, approved):
+    from src.agents import articles, report
+
+    state = _verified_state()
+    state["user_query"] = "Compare solar and wind."
+    state["structured_query"] = {"intent": "comparison", "entities": ["solar", "wind"]}
+    state["verified_claims"].append({"claim": "Wind output was 5 MWh.", "source_ids": ["two"]})
+
+    def respond(agent, *args, **kwargs):
+        event = {"agent": agent, "status": "completed"}
+        if agent == "article_review":
+            return articles.SourceReview(supported_paragraphs=[1, 2] if approved else [1]), event
+        return articles.Article(
+            paragraphs=[
+                articles.Paragraph(heading="Solar", text="Solar produced 10 MWh.", findings=[1]),
+                articles.Paragraph(heading="Wind", text="Wind produced 5 MWh.", findings=[2]),
+            ]
+        ), event
+
+    monkeypatch.setattr(report, "invoke_agent_llm", respond)
+    monkeypatch.setattr(articles, "invoke_agent_llm", respond)
+    output = write_report(state)["final_answer"]
+    if approved:
+        assert "Solar produced 10 MWh. [one]" in output
+        assert "Wind produced 5 MWh. [two]" in output
+    else:
+        assert "Wind produced" not in output
+        assert "Source excerpts · wind" in output and "Source excerpts · solar" in output
+        assert "Wind output was 5 MWh.” [two]" in output
+
+
 def test_shared_generic_term_does_not_verify_a_different_subject():
     state = create_initial_state("What is the capital of France?")
     state["sources"] = [{"source_id": "one"}]
@@ -280,3 +352,256 @@ def test_report_cannot_swap_numbers_across_valid_citations():
     assert "A reported number" in result["final_answer"]
     assert swapped not in result["final_answer"]
     assert "Solar energy production was 10 MWh. [one]" in result["final_answer"]
+
+
+def test_model_report_cannot_call_two_pages_of_one_file_a_comparison():
+    state = create_initial_state("Compare these two documents")
+    state["sources"] = [
+        {"source_id": "a", "type": "document", "file_path": "left.pdf", "page": 1},
+        {"source_id": "b", "type": "document", "file_path": "left.pdf", "page": 2},
+        {"source_id": "c", "type": "document", "file_path": "right.txt", "page": 1},
+    ]
+    state["verified_claims"] = [
+        {"claim": "Left finding.", "source_ids": ["a", "b"]},
+        {"claim": "Right finding.", "source_ids": ["c"]},
+    ]
+    result = write_report(state, llm=RunnableLambda(lambda _: "Only left [a] and [b]"))
+    assert "Only left" not in result["final_answer"]
+    assert "Right finding. [c]" in result["final_answer"]
+    assert result["completion_status"] == "degraded"
+
+
+@pytest.mark.parametrize(
+    "draft",
+    [
+        "Solar energy production was 10 MWh.\nWind output was 5 MWh. [two]\nReferences [one]",
+        "Solar energy production was 10 mWh. [one]",
+        "Solar energy production was not 10 MWh. [one]",
+        "Wind output was 10 MWh. [one]",
+        "Wind output was 10 MWh. [two] Solar energy production was 5 MWh. [one]",
+        "Solar energy production was 10 MWh. [one] [two]",
+        "Solar energy production was 10 MWh. [one]\nThis proves the policy always works.",
+    ],
+)
+def test_each_report_statement_must_match_its_own_evidence(draft):
+    state = _verified_state()
+    state["verified_claims"].append({"claim": "Wind output was 5 MWh.", "source_ids": ["two"]})
+    report = write_report(state, llm=RunnableLambda(lambda _: draft))
+    assert report["completion_status"] == "degraded"
+    assert "deterministic report template" in report["final_answer"]
+    assert "Solar energy production was 10 MWh. [one]" in report["final_answer"]
+    assert "Wind output was 5 MWh. [two]" in report["final_answer"]
+    assert draft not in report["final_answer"]
+
+
+def test_conflicts_are_derived_from_verified_passages_even_when_a_model_disagrees(monkeypatch):
+    from src.agents import verification
+
+    state = _state()
+    statements = ["Solar energy production was 10 MWh.", "Solar energy production was 20 MWh."]
+    state["web_evidence"][1]["content"] = statements[1]
+    assessment = verification.VerificationSchema.model_validate(
+        {
+            "claims": [
+                {"claim": text, "source_ids": [sid], "status": "verified"}
+                for sid, text in zip(["one", "two"], statements, strict=True)
+            ],
+            "contradictions": [
+                {
+                    "topic": "Invented topic",
+                    "description": "The sources differ by 999 MWh.",
+                    "conflicting_source_ids": ["one", "two"],
+                }
+            ],
+        }
+    )
+    monkeypatch.setattr(
+        verification,
+        "assess_passages",
+        lambda *args: (assessment, {"agent": "verification", "status": "completed"}),
+    )
+    result = verify(state)
+    (conflict,) = result["contradictions"]
+    assert "10 MWh" in conflict["description"] and "20 MWh" in conflict["description"]
+    assert "999" not in str(result)
+    assessment.claims.pop()
+    rejected = verify(state)
+    assert not rejected["contradictions"]
+    assert rejected["current_route"] == "needs_more_research"
+
+
+def test_matching_statements_with_opposite_polarity_need_review():
+    state = create_initial_state("Is the turbine operational?")
+    state["sources"] = [{"source_id": "a"}, {"source_id": "b"}]
+    state["web_evidence"] = [
+        {"source_id": "a", "content": "The turbine is operational."},
+        {"source_id": "b", "content": "The turbine is not operational."},
+    ]
+    result = verify(state)
+    assert result["current_route"] == "needs_more_research"
+    (conflict,) = result["contradictions"]
+    assert conflict["topic"] == "Opposite statements"
+    assert conflict["conflicting_source_ids"] == ["a", "b"]
+    state["web_evidence"][1]["content"] = "The turbine is operational in summer."
+    assert not verify(state)["contradictions"]
+
+
+def test_a_missing_unit_cannot_hide_conflicting_sources():
+    state = create_initial_state("What is the mean latency?")
+    state["sources"] = [{"source_id": sid} for sid in ("a", "b", "c")]
+    state["web_evidence"] = [
+        {"source_id": "a", "content": "Mean latency was 20."},
+        {"source_id": "b", "content": "Mean latency was 20 ms."},
+        {"source_id": "c", "content": "Mean latency was 0.03 s."},
+    ]
+    result = verify(state)
+    assert "missing unit" in result["verification_gap"]
+    (conflict,) = result["contradictions"]
+    assert set(conflict["conflicting_source_ids"]) == {"b", "c"}
+
+
+def test_selected_findings_lead_both_answer_and_report_without_dropping_other_evidence():
+    state = _verified_state()
+    state["verified_claims"].append({"claim": "Wind output was 5 MWh.", "source_ids": ["two"]})
+    result = write_report(state, llm=RunnableLambda(lambda _: "Wind output was 5 MWh. [two]"))
+    assert result["completion_status"] == "completed"
+    assert result["verified_claims"][0]["source_ids"] == ["two"]
+    report = result["final_answer"]
+    assert report.index("Wind output") < report.index("Solar energy production")
+    assert report.count("Wind output") == 1 and "## References" in report
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "",
+        "wrong_number",
+        "wrong_unit",
+        "wrong_sign",
+        "negation",
+        "unknown_id",
+        "rejected",
+        "review_failure",
+    ],
+)
+def test_blog_draft_and_paragraph_review_use_only_cited_evidence(monkeypatch, problem):
+    from src.agents import articles
+
+    state = _verified_state()
+    state["structured_query"]["article_topic"] = "Local energy"
+    state["verified_claims"].append({"claim": "Wind output was 5 MWh.", "source_ids": ["two"]})
+
+    def respond(agent, template, inputs, **kwargs):
+        event = {"agent": agent, "status": "completed"}
+        if agent == "article_review":
+            if problem == "review_failure":
+                return None, {"agent": agent, "status": "failed"}
+            supported = [1] if problem == "rejected" else [1, 2]
+            return articles.SourceReview(supported_paragraphs=supported), event
+        draft = articles.Article(
+            paragraphs=[
+                articles.Paragraph(text="Solar panels produced 10 MWh.", findings=[1]),
+                articles.Paragraph(
+                    heading="Wind energy",
+                    text={
+                        "wrong_number": "Wind generated 10 MWh.",
+                        "wrong_unit": "Wind generated 5 mWh.",
+                        "wrong_sign": "Wind generated −5 MWh.",
+                        "negation": "Wind generated no power.",
+                    }.get(problem, "Wind generated 5 MWh."),
+                    findings=[99] if problem == "unknown_id" else [2],
+                ),
+            ]
+        )
+        return draft, event
+
+    monkeypatch.setattr(articles, "invoke_agent_llm", respond)
+    result = write_report(state)
+    article = result["final_answer"]
+    assert result["agent_execution_results"][-1]["agent"] == "report"
+    if problem:
+        assert result["completion_status"] == "degraded"
+        assert "Source excerpts" in article and "Wind generated" not in article
+    else:
+        assert result["completion_status"] == "completed"
+        assert "## Wind energy" in article and "Solar panels produced 10 MWh. [one]" in article
+        assert "Wind generated 5 MWh. [two]" in article
+    assert "## References" in article and "[one]" in article and "[two]" in article
+
+
+def test_article_keeps_reviewed_sections_when_one_paragraph_is_wrong(monkeypatch):
+    from src.agents import articles
+
+    state = _verified_state()
+    state["structured_query"]["article_topic"] = "Local energy"
+    state["verified_claims"].append({"claim": "Wind output was 5 MWh.", "source_ids": ["two"]})
+
+    def respond(agent, template, inputs, **kwargs):
+        event = {"agent": agent, "status": "completed"}
+        if agent == "article_review":
+            assert "999" not in inputs["checks"]
+            return articles.SourceReview(supported_paragraphs=[1, 4]), event
+        return articles.Article(
+            paragraphs=[
+                articles.Paragraph(text="Solar panels produced 10 MWh.", findings=[1]),
+                articles.Paragraph(text="Wind generated 999 MWh.", findings=[2]),
+                articles.Paragraph(text="Solar output doubled.", findings=[1]),
+                articles.Paragraph(heading="Wind", text="Wind generated 5 MWh.", findings=[2]),
+            ]
+        ), event
+
+    monkeypatch.setattr(articles, "invoke_agent_llm", respond)
+    result = write_report(state)
+    assert result["completion_status"] == "degraded"
+    article = result["final_answer"]
+    assert "Solar panels produced 10 MWh. [one]" in article
+    assert "Wind generated 5 MWh. [two]" in article
+    assert "999" not in article and "doubled" not in article and "were omitted" in article
+
+
+@pytest.mark.parametrize("omit_update", [False, True])
+def test_reviewed_timeline_must_retain_the_current_period(monkeypatch, omit_update):
+    from datetime import date
+
+    from src.agents import articles
+
+    year = date.today().year
+    state = _verified_state()
+    state["structured_query"].update(article_topic="Silver Lake Railway", brief=True, timeline=True)
+    state["verified_claims"] = [
+        {"claim": "Silver Lake Railway opened its first station in 1901.", "source_ids": ["one"]},
+        {"claim": "Silver Lake Railway added a branch in 1920.", "source_ids": ["two"]},
+        {"claim": f"Silver Lake Railway reopened the station in {year}.", "source_ids": ["two"]},
+    ]
+
+    def respond(agent, template, inputs, **kwargs):
+        event = {"agent": agent, "status": "completed"}
+        if agent == "article_review":
+            assert "currently operates" not in inputs["checks"]
+            accepted = [1, 2] if omit_update else [1, 2, 3]
+            return articles.SourceReview(supported_paragraphs=accepted), event
+        return articles.Article(
+            paragraphs=[
+                articles.Paragraph(text="A first station opened in 1901.", findings=[1]),
+                articles.Paragraph(text="The railway added a branch in 1920.", findings=[2]),
+                articles.Paragraph(text=f"The station reopened in {year}.", findings=[3]),
+                articles.Paragraph(text="The railway currently operates nationwide.", findings=[1]),
+            ]
+        ), event
+
+    monkeypatch.setattr(articles, "invoke_agent_llm", respond)
+    report = write_report(state)["final_answer"]
+    assert str(year) in report and "1901" in report and "currently operates" not in report
+    assert ("Source excerpts" in report) == omit_update
+    assert "A first station opened in 1901. [one]" in report
+    if omit_update:
+        assert f"“Silver Lake Railway reopened the station in {year}.” [two]" in report
+        assert f"The station reopened in {year}." not in report
+
+
+def test_brief_spreads_milestones_across_the_timeline():
+    from src.agents.articles import timeline_findings
+
+    years = [1901, 1903, 1904, 1905, 1918, 1965, 1991]
+    claims = [{"claim": f"The railway added a station in {y}."} for y in years]
+    assert timeline_findings(claims, 4) == [claims[i] for i in (0, 4, 5, 6)]

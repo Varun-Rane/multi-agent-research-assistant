@@ -7,7 +7,8 @@ from pathlib import Path
 import streamlit as st
 from langgraph.types import Command
 
-from app.results import show_results
+from app.results import reader_citations, show_results
+from src.llm import session_settings
 from src.memory import chat_messages, get_sqlite_checkpointer, make_thread_config
 from src.state import create_initial_state
 from src.tools.document_tools import ALLOWED_UPLOAD_EXTENSIONS, save_uploaded_bytes
@@ -71,6 +72,8 @@ def restore_chat(thread_id: str):
         session.chat_messages.append({"role": "user", "content": state["user_query"]})
     elif state.get("final_answer"):
         session.last_research_state = state
+        if state.get("structured_query", {}).get("article_topic"):
+            session.result_view = "Report"
     else:
         session.run_error = "This run stopped before a report was saved."
         session.chat_messages.append({"role": "user", "content": state.get("user_query", "")})
@@ -80,7 +83,11 @@ def run_research(graph_input):
     """Stream node progress and keep the checkpoint open until the last update."""
     config = make_thread_config(st.session_state.thread_id)
     saver = get_sqlite_checkpointer()
-    with closing(saver.conn), st.status("Starting research…", type="compact") as progress:
+    with (
+        session_settings(st.session_state.get("model_settings")),
+        closing(saver.conn),
+        st.status("Starting research…", type="compact") as progress,
+    ):
         graph = build_workflow(checkpointer=saver)
         for update in graph.stream(graph_input, config=config, stream_mode="updates"):
             for node in update:
@@ -102,7 +109,8 @@ def run_research(graph_input):
     st.session_state.last_research_state = result
     st.session_state.chat_messages[-1]["content"] = result["user_query"]
     st.session_state.chat_messages.append({"role": "assistant", "content": result["final_answer"]})
-    st.session_state.result_view = "Answer"
+    article = result.get("structured_query", {}).get("article_topic")
+    st.session_state.result_view = "Report" if article else "Answer"
 
 
 def _set_question(question: str) -> None:
@@ -182,7 +190,7 @@ def _update_uploads(key: str) -> None:
                 file.name, file.getvalue()
             )
         except (ValueError, OSError) as exc:
-            rejected.append(f"{file.name} · {exc}")
+            rejected.append(f"{file.name} · Upload failed ({type(exc).__name__}).")
     st.session_state["upload_cache"] = saved
     st.session_state["upload_errors"] = rejected
 
@@ -290,7 +298,7 @@ def _earlier_questions(messages: list[dict[str, str]]) -> None:
                 on_change="rerun",
             ) as previous:
                 if previous.open:
-                    st.markdown(message["content"])
+                    st.markdown(reader_citations(message["content"]))
 
 
 def ask_for_clarification(pending: dict) -> str | None:

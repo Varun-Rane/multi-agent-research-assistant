@@ -1,50 +1,150 @@
-# Byte-compiled / optimized files
+
+# ============================================================
+# Python bytecode and compiled files
+# ============================================================
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
+*.pyd
+*.pyo
 
+# ============================================================
 # Virtual environments
+# ============================================================
 .venv/
 venv/
 env/
 ENV/
 
-# Environment variables & secrets
+# ============================================================
+# Environment variables, secrets and credentials
+# ============================================================
 .env
 .env.*
 !.env.example
 
-# Testing & linting caches
+secrets.toml
+credentials.json
+service_account.json
+*.pem
+*.key
+
+# ============================================================
+# Testing, linting and type-checking caches
+# ============================================================
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.pyright/
+.hypothesis/
+.tox/
+.nox/
 .coverage
+.coverage.*
 htmlcov/
+coverage.xml
 *.cover
 
-# Runtime data: uploads, FAISS indexes, exports, SQLite checkpoints
-data/
-requirements.txt
+# ============================================================
+# Python build and distribution artifacts
+# ============================================================
+build/
+dist/
+*.egg-info/
+.eggs/
 
-# Model caches
+# ============================================================
+# Application runtime data
+# Uploads, FAISS indexes, generated reports, chat history,
+# SQLite checkpoints and research execution results
+# ============================================================
+/data/
+
+# Local databases outside the runtime directory
+/*.sqlite
+/*.sqlite3
+/*.sqlite-wal
+/*.sqlite-shm
+/*.sqlite3-wal
+/*.sqlite3-shm
+/*.db
+/*.db-wal
+/*.db-shm
+
+# ============================================================
+# Model weights and model caches
+# ============================================================
 .cache/
 huggingface/
+model_cache/
+models_cache/
 
-# Logs
+*.safetensors
+*.ckpt
+*.pth
+*.pt
+*.onnx
+*.gguf
+
+# ============================================================
+# Logs and temporary files
+# ============================================================
 logs/
 *.log
+*.tmp
+*.bak
+*.temp
+*.swp
+*.swo
 
-# IDE & OS files
+/tmp/
+/scratch/
+
+# ============================================================
+# Jupyter Notebook checkpoints
+# ============================================================
+.ipynb_checkpoints/
+
+# ============================================================
+# IDE and operating system files
+# ============================================================
 .vscode/
 .idea/
-*.swp
 .DS_Store
 Thumbs.db
+Desktop.ini
 
-# Local agent tooling (Streamlit skill symlinks)
+# ============================================================
+# Local AI coding agent tooling
+# ============================================================
 .agents/
 .claude/
+.antigravity/
+.codex/
+.gemini/
 
-# Share the theme, keep local settings and secrets private.
+# ============================================================
+# Streamlit
+# Share application theme, exclude local settings and secrets
+# ============================================================
 .streamlit/*
 !.streamlit/config.toml
+
+# ============================================================
+# Generated research evaluation results
+# Preserve evaluation scripts, documentation and test fixtures
+# ============================================================
+/research_quality_pack/outputs/
+/research_quality_pack/results/
+/research_quality_pack/exports/
+/research_quality_pack/cache/
+/research_quality_pack/logs/
+
+# ============================================================
+# Coverage and generated test reports
+# ============================================================
+.pytest_reports/
+test-results/
+junit.xml
+    

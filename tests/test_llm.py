@@ -166,3 +166,61 @@ def test_model_not_found_explains_which_settings_to_check(monkeypatch):
     assert event["status"] == "degraded"
     assert "GROQ_MODEL_FAST" in event["reason"]
     assert "private details" not in str(result)
+
+
+def test_rate_limit_is_bounded_and_safe(monkeypatch):
+    from types import SimpleNamespace
+
+    calls, sleeps = [], []
+
+    def request(*args):
+        calls.append(args[-1])
+        error = RuntimeError("private response")
+        error.status_code = 429
+        error.response = SimpleNamespace(headers={"retry-after": "2"})
+        raise error
+
+    monkeypatch.setattr(llm, "get_llm", lambda **kwargs: object())
+    monkeypatch.setattr(llm, "ask_model", request)
+    monkeypatch.setattr(llm, "sleep", sleeps.append)
+    _, event = llm.invoke_agent_llm(
+        "report", "{x}", {"x": "anything"}, tier="primary", temperature=0, fallback="Used extracts."
+    )
+    assert calls == ["groq", "groq", "huggingface", "huggingface"]
+    assert sleeps == [2, 2]
+    assert "429" in event["reason"] and "private response" not in str(event)
+
+
+def test_tool_schema_400_uses_validated_json_once(monkeypatch):
+    class Rejected(RuntimeError):
+        status_code = 400
+        code = "tool_use_failed"
+
+    class Model:
+        def with_structured_output(self, schema, method):
+            assert method == "json_mode"
+            return RunnableLambda(lambda x: {"domain": "validated"})
+
+    def reject(*args):
+        raise Rejected()
+
+    monkeypatch.setattr(llm, "ask_model", reject)
+    result, reason = llm.provider_request(
+        Model(),
+        build_agent_prompt("query_understanding", "{x}"),
+        {"x": "test"},
+        StructuredQuerySchema,
+        "groq",
+    )
+    assert result.domain == "validated" and "400" in reason
+    Rejected.code = "other"
+    with pytest.raises(Rejected):
+        llm.provider_request(Model(), None, {}, StructuredQuerySchema, "groq")
+
+
+def test_session_model_configuration_is_scoped():
+    original = llm.current_settings()
+    alternate = LLMSettings(_env_file=None, LLM_PROVIDER="huggingface")
+    with llm.session_settings(alternate):
+        assert llm.current_settings().llm_provider == "huggingface"
+    assert llm.current_settings().llm_provider == original.llm_provider
